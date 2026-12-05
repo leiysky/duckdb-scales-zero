@@ -8,6 +8,28 @@ from pathlib import Path
 from .ast import ident, literal
 
 
+# These settings affect temporal values, comparisons and implicit ORDER BY semantics.
+SESSION_OPTIONS = (
+    "TimeZone",
+    "Calendar",
+    "default_order",
+    "default_null_order",
+    "default_collation",
+)
+
+
+def session_settings(db):
+    projection = ", ".join("current_setting(?)" for _ in SESSION_OPTIONS)
+    values = db.execute("SELECT " + projection, list(SESSION_OPTIONS)).fetchone()
+    return dict(zip(SESSION_OPTIONS, values))
+
+
+def apply_settings(db, settings):
+    for name in SESSION_OPTIONS:
+        if name in settings:
+            db.execute(f"SET {name} = ?", [settings[name]])
+
+
 def commit(path, record):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

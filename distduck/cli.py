@@ -12,7 +12,7 @@ from .objects import ObjectStore
 from .planner import Planner
 from .race import race
 from .runtime import engine, execute
-from .storage import bind_snapshot, commit, files_sql, snapshot
+from .storage import bind_snapshot, commit, files_sql, session_settings, snapshot
 
 
 def main():
@@ -101,6 +101,7 @@ def main():
                 task_timeout=a.task_timeout,
                 remote=remote,
                 pool_factory=pool_factory,
+                settings=session_settings(db),
             )
         else:
             plan = Planner(db, tables, a.workers, a.buckets).compile(stmt)
@@ -134,7 +135,7 @@ def main():
             finally:
                 pool.close()
             report = dict(winner="distributed", stages=len(plan["stages"]))
-        if remote:
+        if remote and a.mode != "race":
             result["object_manifest"] = store.url(remote["prefix"] + "/result.json")
             commit(a.run / "result.json", result)
         rows = db.execute(

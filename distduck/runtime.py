@@ -18,7 +18,7 @@ import duckdb
 from .diagnostic import split_copy
 from .objects import ObjectStore
 from .planner import INPUT
-from .storage import commit, files_sql, integer_wire_projection
+from .storage import apply_settings, commit, files_sql, integer_wire_projection
 
 
 def engine(threads, memory_mb, scratch):
@@ -98,6 +98,7 @@ def run_attempt(db, job):
         block_reads=after.ru_inblock - usage.ru_inblock,
         block_writes=after.ru_oublock - usage.ru_oublock,
         identity=job["identity"],
+        settings=job.get("settings", {}),
         stage=stage["id"],
         task=task,
         attempt=attempt,
@@ -149,12 +150,17 @@ def worker_loop(pipe, cancel, threads, memory_mb, scratch):
         db.interrupt()
 
     threading.Thread(target=interrupt, daemon=True).start()
+    active_settings = None
     pipe.send(("ready", os.getpid()))
     while True:
         job = pipe.recv()
         if job is None:
             return
         try:
+            settings = job.get("settings", {})
+            if settings != active_settings:
+                apply_settings(db, settings)
+                active_settings = settings
             winner, created = run_attempt(db, job)
             pipe.send(("ok", winner, created))
         except Exception as e:
@@ -367,6 +373,7 @@ def execute(
                 else {}
             ),
             identity=identity,
+            settings=plan.get("settings", {}),
             root=str(root),
             stage=stages[sid],
             task=tid,
@@ -485,7 +492,11 @@ def execute(
                             raise ValueError(
                                 "committed file is outside its shared task attempt"
                             )
-                    if msg[0] == "committed" and data["attempt"] == msg[1]:
+                    if (
+                        msg[0] == "committed"
+                        and data["attempt"] == msg[1]
+                        and msg[2] is not None
+                    ):
                         data["manifest_request_seconds"] = msg[2]
                     complete(key, data)
                     startup_failures = 0

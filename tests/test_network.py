@@ -17,9 +17,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import duckdb
 
-from distduck.network import ControlServer, NetworkWorkers
+from distduck.network import ControlHandler, ControlServer, NetworkWorkers
+from distduck.objects import ObjectError, ObjectStore
+from distduck.planner import Planner
 from distduck.race import local_leg, race
-from distduck.runtime import execute
+from distduck.runtime import Workers, execute
+from distduck.storage import apply_settings
 
 
 def local_after_remote_upload(pipe, stop, sql, tables, folder, *args):
@@ -133,7 +136,11 @@ class NetworkExecution(unittest.TestCase):
                     "128",
                     "--scratch",
                     str(self.root / name),
-                ]
+                ],
+                env=dict(
+                    os.environ,
+                    TZ="Asia/Shanghai" if name == "first" else "America/Los_Angeles",
+                ),
             )
             self.daemons[name] = proc
         self.addCleanup(self.stop_daemons)
@@ -179,6 +186,149 @@ class NetworkExecution(unittest.TestCase):
         self.assertEqual([r["status"] for r in result["trace"]], ["committed"])
         self.assertEqual(len(self.connections), 2)
 
+    def test_coordinator_settings_on_both_daemons_and_local_workers(self):
+        settings = dict(
+            TimeZone="UTC",
+            Calendar="gregorian",
+            default_order="DESC",
+            default_null_order="NULLS_FIRST",
+            default_collation="nocase",
+        )
+        sql = """SELECT DATE '2026-01-01' AS reference_day,
+                    TIMESTAMPTZ '2026-01-01 00:30:00+00'::DATE AS early_day,
+                    TIMESTAMPTZ '2026-01-01 18:30:00+00'::DATE AS late_day,
+                    current_setting('TimeZone') AS zone, current_setting('Calendar') AS calendar,
+                    current_setting('default_order') AS direction,
+                    current_setting('default_null_order') AS nulls,
+                    current_setting('default_collation') AS collation_name"""
+        with duckdb.connect() as coordinator:
+            apply_settings(coordinator, settings)
+            expected = coordinator.execute(sql).fetchall()
+            plan = Planner(coordinator, {}, 2).compile(sql)
+        # Run the compiled constant stage once on each slot to check both environments.
+        self.assertEqual(len(plan["stages"]), 1)
+        plan["stages"][0].update(tasks=2, buckets=2, mode="keep")
+        self.assertEqual(plan["settings"], settings)
+        local = Workers(2, 2, 256, self.root)
+        self.addCleanup(local.close)
+        local.start_all()
+        for pool, folder, remote in [
+            (local, "local-query", None),
+            (self.pool, "remote-query", self.remote),
+        ]:
+            result = execute(plan, pool, self.root / folder, remote=remote, timeout=15)
+            self.assertEqual(len(result["tasks"]), 2)
+            if remote:
+                self.assertEqual(
+                    {t["node"] for t in result["tasks"]}, set(self.daemons)
+                )
+            for task in result["tasks"]:
+                if remote:
+                    key = f"/bench/runs/test/s=0/t={task['task']}/commit.json"
+                    manifest = json.loads(self.store.objects[key])
+                else:
+                    manifest = json.loads(
+                        (
+                            self.root
+                            / folder
+                            / "s=0"
+                            / f"t={task['task']}"
+                            / "commit.json"
+                        ).read_text()
+                    )
+                self.assertEqual(manifest["settings"], settings)
+                path = manifest["buckets"][task["task"]][0]["path"]
+                if remote:
+                    body = self.store.objects[unquote(urlsplit(path).path)]
+                    path = self.root / "dates.parquet"
+                    path.write_bytes(body)
+                with duckdb.connect() as reader:
+                    self.assertEqual(
+                        reader.execute(
+                            "FROM read_parquet(?, hive_partitioning=false)", [str(path)]
+                        ).fetchall(),
+                        expected,
+                    )
+
+    def test_reconnect_after_short_control_response(self):
+        truncated = threading.Event()
+        send_header = ControlHandler.send_header
+
+        def truncate_once(handler, key, value):
+            if key == "Content-Length" and not truncated.is_set():
+                truncated.set()
+                handler.close_connection = True
+                value = str(int(value) + 1)
+            send_header(handler, key, value)
+
+        with patch.object(ControlHandler, "send_header", truncate_once):
+            self.assertTrue(truncated.wait(3))
+            deadline = time.monotonic() + 3
+            while len(self.connections) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertGreaterEqual(len(self.connections), 3)
+        self.assertTrue(all(p.poll() is None for p in self.daemons.values()))
+        self.answer(self.run_query())
+
+    def test_manifest_read_retries_without_reassigning_task(self):
+        request = ObjectStore.request
+        reads = []
+
+        def fail_first(store, method, key, *args, **kwargs):
+            if method == "GET" and key.endswith("commit.json"):
+                reads.append(key)
+                if len(reads) == 1:
+                    raise ObjectError(503, key)
+            return request(store, method, key, *args, **kwargs)
+
+        with patch.object(ObjectStore, "request", fail_first):
+            result = self.run_query()
+        self.answer(result)
+        self.assertEqual(len(reads), 2)
+        self.assertEqual([r["attempt"] for r in result["trace"]], [1])
+
+    def test_oversized_dispatch_leaves_workers_available(self):
+        plan = {
+            **self.plan,
+            "stages": [
+                {
+                    **self.plan["stages"][0],
+                    "sql": "SELECT 17 AS answer /*" + "x" * 8192 + "*/",
+                }
+            ],
+        }
+        with patch("distduck.network.MAX_MESSAGE", 4096):
+            with self.assertRaisesRegex(ValueError, "control message exceeds"):
+                execute(plan, self.pool, self.root / "oversize", remote=self.remote)
+        self.answer(self.run_query())
+        self.assertTrue(all(p.poll() is None for p in self.daemons.values()))
+
+    def test_cancelled_network_race_mirrors_terminal_status(self):
+        stop = threading.Event()
+        stop.set()
+        folder = self.root / "cancelled"
+        with self.assertRaises(InterruptedError):
+            race(
+                "SELECT 17",
+                {},
+                folder,
+                2,
+                4,
+                512,
+                stop=stop,
+                remote=self.remote,
+                pool_factory=lambda *args: self.pool,
+            )
+        status = json.loads((folder / "result.json").read_text())
+        self.assertEqual(
+            status.pop("object_manifest"),
+            self.remote["endpoint"] + "/bench/runs/test/result.json",
+        )
+        self.assertEqual(status, {"status": "cancelled"})
+        self.assertEqual(
+            json.loads(self.store.objects["/bench/runs/test/result.json"]), status
+        )
+
     def fail_node(self, pause):
         first_put, retry_put = threading.Event(), threading.Event()
         release_old, release_retry = threading.Event(), threading.Event()
@@ -220,6 +370,7 @@ class NetworkExecution(unittest.TestCase):
         self.assertEqual(len({r["node"] for r in result["trace"]}), 2)
         self.assertEqual(result["tasks"][0]["node"] == old_slot.name, pause)
         self.assertEqual(self.store.conflicts, int(pause))
+        self.assertEqual("manifest_request_seconds" in result["tasks"][0], not pause)
         self.assertEqual(result["late_commits_after_loss"], int(pause))
 
     def test_reassign_after_node_death(self):

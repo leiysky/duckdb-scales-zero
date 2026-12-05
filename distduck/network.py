@@ -22,6 +22,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from .runtime import Workers, engine, mark_work, run_attempt
+from .storage import apply_settings
 
 VERSION = 1
 MAX_MESSAGE = 32 * 1024 * 1024
@@ -63,8 +64,19 @@ class Lease:
         with self.pool.condition:
             if self.lost:
                 raise BrokenPipeError("worker disconnected")
-            self.job = job
-            self.lease = uuid.uuid4().hex
+            lease = uuid.uuid4().hex
+            payload = {k: v for k, v in job.items() if k not in ("root", "race_clock")}
+            self.wire = encode(
+                dict(
+                    self.pool.envelope,
+                    action="run",
+                    lease=lease,
+                    job=payload,
+                    threads=self.pool.threads,
+                    memory=self.pool.memory,
+                )
+            )
+            self.job, self.lease = job, lease
             self.working = False
             self.pool.condition.notify_all()
 
@@ -97,7 +109,9 @@ class ControlHandler(BaseHTTPRequestHandler):
                 self.send_error(413)
                 return
             request = json.loads(self.rfile.read(length))
-            reply = encode(pool.poll(request))
+            reply = pool.poll(request)
+            if not isinstance(reply, bytes):
+                reply = encode(reply)
         except (KeyError, IndexError, ValueError, TypeError):
             self.send_error(400, "invalid control message")
             return
@@ -181,6 +195,9 @@ class NetworkWorkers:
         self.retired_at = None
         self.empty_since = None
         self.epoch = uuid.uuid4().hex
+        self.envelope = dict(
+            epoch=self.epoch, interval=self.interval, timeout=self.heartbeat_timeout
+        )
         self.server = ControlServer(
             (str(ip), int(port)), ControlHandler, bind_and_activate=False
         )
@@ -214,11 +231,7 @@ class NetworkWorkers:
             if not m.get("lease") or m.get("state") == "done":
                 self.unconfirmed.discard(m["instance"])
                 self.condition.notify_all()
-            reply = {
-                "epoch": self.epoch,
-                "interval": self.interval,
-                "timeout": self.heartbeat_timeout,
-            }
+            reply = self.envelope
             slot = self.nodes.get(m["instance"])
             lease = m.get("lease")
             if lease and (m.get("epoch") != self.epoch or slot is None):
@@ -257,7 +270,7 @@ class NetworkWorkers:
                         )
                     else:
                         raise ValueError("unexpected worker result")
-                    slot.job = slot.lease = None
+                    slot.job = slot.lease = slot.wire = None
                 else:
                     return dict(reply, action="continue")
             elif lease and m.get("state") != "done":
@@ -267,17 +280,7 @@ class NetworkWorkers:
                     lambda: slot.job or slot.lost or self.closing, self.interval
                 )
             if slot.job and not slot.lost and not self.closing:
-                job = {
-                    k: v for k, v in slot.job.items() if k not in ("root", "race_clock")
-                }
-                return dict(
-                    reply,
-                    action="run",
-                    lease=slot.lease,
-                    job=job,
-                    threads=self.threads,
-                    memory=self.memory,
-                )
+                return slot.wire
             return dict(reply, action="idle")
 
     def events(self, timeout):
@@ -367,12 +370,19 @@ def task_child(pipe, job, scratch, threads, memory):
     try:
         db = engine(threads, memory, Path(scratch) / "spill")
         try:
-            winner, _ = run_attempt(
+            apply_settings(db, job.get("settings", {}))
+            winner, created = run_attempt(
                 db, dict(job, root=scratch, race_clock=str(Path(scratch) / "started"))
             )
         finally:
             db.close()
-        pipe.send(["committed", winner["attempt"], winner["manifest_request_seconds"]])
+        pipe.send(
+            [
+                "committed",
+                winner["attempt"],
+                winner["manifest_request_seconds"] if created else None,
+            ]
+        )
     except Exception as error:
         pipe.send(["error", type(error).__name__, str(error)])
     finally:
@@ -486,7 +496,10 @@ def serve_worker(a):
                 size = int(response.getheader("Content-Length", "-1"))
                 if not 0 < size <= MAX_MESSAGE:
                     raise ValueError("invalid control response length")
-                reply = json.loads(response.read(size))
+                payload = response.read(size)
+                if len(payload) != size:
+                    raise ConnectionError("incomplete control response")
+                reply = json.loads(payload)
             except ssl.SSLCertVerificationError:
                 raise
             except (OSError, http.client.HTTPException):
