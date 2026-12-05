@@ -6,14 +6,12 @@ The current launcher runs all workers on **one Linux or macOS host**. Local file
 
 ## Run your first query
 
-From the repository root, use Python 3.11 or later and a local filesystem that supports hard links. DuckDB is pinned to 2.0.1 because the coordinator uses that version's optimized-plan SQL exporter and parser. The following commands install the CLI, generate eight tables and 22 queries, and run a grouped aggregation on two workers. The generator installs DuckDB's `tpch` extension on first use, which requires network access or a previously installed matching extension.
+Run the commands from the repository root with uv and a local filesystem that supports hard links. The project requires Python 3.11 or later. DuckDB is pinned to 2.0.1 because the coordinator uses that version's optimized-plan SQL exporter and parser. The following commands install the CLI, generate eight tables and 22 queries, and run a grouped aggregation on two workers. The generator installs DuckDB's `tpch` extension on first use, which requires network access or a previously installed matching extension. [Install uv](https://docs.astral.sh/uv/getting-started/installation/)
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e .
-python bench/make_inputs.py runs/sf1 --sf 1
-distduck runs/sf1/snapshot runs/sf1/statements/parquet/Q01.sql runs/q01 \
+uv sync --locked
+uv run python bench/make_inputs.py runs/sf1 --sf 1
+uv run distduck runs/sf1/snapshot runs/sf1/statements/parquet/Q01.sql runs/q01 \
   --workers 2 --threads 4 --memory-mb 1024 --print-rows
 ```
 
@@ -22,9 +20,9 @@ The summary reports `"winner": "distributed"` and `"rows": 4`. Four rows follow,
 To try speculation, run the same statement in a second directory. The local query starts immediately. When its delay expires, the coordinator starts the distributed plan if the local result is still pending. The first published result wins.
 
 ```sh
-distduck runs/sf1/snapshot runs/sf1/statements/parquet/Q01.sql runs/q01-race \
+uv run distduck runs/sf1/snapshot runs/sf1/statements/parquet/Q01.sql runs/q01-race \
   --mode race --delay 0.1 --workers 2 --threads 4 --memory-mb 1024
-python -m unittest discover -s tests -v
+uv run python -m unittest discover -s tests -v
 ```
 
 ## Bring your own Parquet tables
@@ -32,8 +30,8 @@ python -m unittest discover -s tests -v
 Place one `<table>.parquet` file per table in a source directory. Preparation checks schema and row multiplicities against the rewritten files, then records their SHA-256 hashes. The CLI also accepts an existing snapshot laid out as `snapshot/<table>/*.parquet`. Keep the snapshot immutable throughout each run.
 
 ```sh
-python bench/prepare.py data/original runs/snapshot
-distduck runs/snapshot query.sql runs/my-query --task-timeout 600 --print-rows
+uv run python bench/prepare.py data/original runs/snapshot
+uv run distduck runs/snapshot query.sql runs/my-query --task-timeout 600 --print-rows
 ```
 
 Use a single trusted analytic `SELECT` statement. The tested workload covers scans, filters, joins, CTEs, aggregates, sorting and limits. The compiler implements a subset of DuckDB's exported plans. Run queries with the OS and storage permissions appropriate for their inputs. `--threads` and `--memory-mb` specify aggregate execution budgets; each worker gets its share. The coordinator and OS cache use additional memory. `--task-timeout` sets the per-attempt deadline in seconds, and `--race-timeout` sets the overall speculative-query deadline. Both default to 300 seconds.
