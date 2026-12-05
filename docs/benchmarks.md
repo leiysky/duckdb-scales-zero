@@ -1,0 +1,70 @@
+# Running the benchmarks
+
+Run the commands from a checkout with the package installed. The scripts use DuckDB 2.0.1 and Python's standard library. Local trials run on one host. Worker count changes how a fixed thread and memory budget is divided. Such trials measure query and exchange overhead; multi-host scalability needs measurements on separate machines.
+
+## Generate a workload
+
+```sh
+python bench/make_inputs.py runs/sf10 --sf 10
+```
+
+Start at `--sf 0.1` for a smoke test. Higher scale factors need space for generation, both Parquet layouts, exact multiset checks, and temporary exchange data. The generator runs DuckDB's `dbgen`, obtains the 22 SQL statements from `tpch_queries()`, and runs them in a single DuckDB connection over the original Parquet files to create reference answers. Q11 uses the fraction `0.0001 / scale_factor`, which gives `0.00001` at SF10. It adds the part key to the final sort to make equal-value ties deterministic. These are result comparisons against standalone DuckDB on the generated data. [DuckDB TPC-H extension](https://duckdb.org/docs/current/core_extensions/tpch)
+
+| Generated path under the kit | Purpose |
+| --- | --- |
+| `original/<table>.parquet` | One Zstandard Parquet file per table, with a 122,880-row target. Shared-object experiments use this layout. |
+| `snapshot/<table>/*.parquet` | Multi-file input for local workers. `snapshot/manifest.json` records file hashes. Preparation checks names, types and both directions of `EXCEPT ALL`. |
+| `queries.json`, `statements/parquet/Q01.sql` … `Q22.sql` | A query-name-to-SQL mapping for the harness and individual SQL files for the CLI. |
+| `oracle/Q01.json.gz` … `Q22.json.gz` | Ordered JSON arrays of rows. Decimal and temporal values have explicit type tags. The provenance file records each query and answer hash. |
+| `data-manifest.json`, `statements/sha256.json` | Table sizes and row-group counts, scale factor, query parameters and SQL fingerprints. |
+
+Keep one generated kit for all arms of an experiment. Regenerating at the same scale can produce a different physical layout. For comparisons with another engine, use the same files, SQL, resource budget and answer hashes.
+
+## Local correctness and timing
+
+```sh
+kit=runs/sf10
+python bench/rebind.py "$kit/snapshot" "$kit/queries.json" runs/rebind
+python bench/check.py "$kit/snapshot" "$kit/queries.json" runs/check --workers 1 2 4
+python bench/paired.py "$kit/snapshot" "$kit/queries.json" "$kit/oracle" runs/paired
+python bench/evidence.py runs/paired runs/evidence --paired
+python bench/sensitivity.py "$kit/original" "$kit/snapshot" "$kit/queries.json" "$kit/oracle" runs/sensitivity
+python bench/report.py runs/paired runs/sensitivity runs/report
+```
+
+The default timing suite uses 22 queries, 1/2/4 workers and four counterbalanced blocks. Within each arm a fresh session runs the same SQL twice. The first and warm measurements include complete result fetching. Worker startup is recorded separately and the OS file cache stays enabled. The harness checks row order, multiplicity, NULLs and physical return types. Integers and decimals compare exactly; floating-point values allow `1e-10` relative or `1e-9` absolute error. The empty-input graph provides a separate estimate of fixed stage overhead.
+
+For a shorter check, pass `--workers 2 --blocks 1` to `bench/paired.py`. The full report expects the default matrix. Use `bench/retry.py --help` for a four-block comparison of a healthy query, a worker lost before commit and a worker lost after commit but before acknowledgement.
+
+## Time and bytes attributable to exchange
+
+```sh
+python bench/codec.py "$kit/snapshot" "$kit" runs/codec
+python bench/attribution.py "$kit/snapshot" "$kit/queries.json" "$kit/oracle" runs/barriers
+python bench/resident.py "$kit/snapshot" "$kit" runs/paired runs/resident
+python bench/attribution_report.py runs/barriers runs/resident runs/paired runs/evidence
+```
+
+The codec experiment changes only intermediate Parquet compression. It records actual file bytes and, outside the timed interval, footer encodings and row-group sizes. The one-worker probe creates temporary tables between decoding, computation and encoding. This changes opportunities for pipelining and projection pushdown, so its timings appear separately from ordinary execution. A second control replays the same stages in the same order using temporary tables for intermediate results. Those tables can spill. CPU time summed across threads and service request durations can overlap in wall time.
+
+## Shared object storage
+
+The benchmark client expects an **anonymous path-style HTTP(S) test service**. It needs HEAD and ranged GET, single PUT of immutable files, `If-None-Match: *` with HTTP 412 for a losing commit, ListObjectsV2 with prefix and continuation-token support, and DELETE for cleanup. The suite also reads `GET /__stats?prefix=…` counters. This last endpoint belongs to the benchmark service. Supply a service with that contract before running the remote suite. The client supports DuckDB HTTP reads and single uploads of at most 5 GiB.
+
+Generate a kit as above and make its eight `original/*.parquet` files available under one input prefix. For example, if the bucket is `bench` and the input prefix is `frozen/sf100`, a table is reachable as `$ENDPOINT/bench/frozen/sf100/lineitem.parquet`. Oversized source files can be provisioned in the service's backing directory. A separate writable `runs/` prefix holds query output. The generator's SQL uses the table names bound to the snapshot by the client.
+
+```sh
+python bench/make_inputs.py runs/sf100 --sf 100
+python bench/remote_suite.py "$ENDPOINT" bench frozen/sf100 runs/sf100 runs/remote-5ms \
+  --latency-ms 5 --workers 1 2 4 --threads 8 --memory-mb 4096 --task-timeout 900
+```
+
+Configure network latency and bandwidth **on the service**. The command-line values record the settings used for that trial. Keep other readers off the input prefix during measurement. The suite saves before/after service counters for source and run prefixes, then reclaims that run's objects. For inputs at the bucket root, pass `''` as the input prefix. The `source_by_prefix` field then holds separate counters for the input file prefixes, and `run` covers only the current exchange and result files. One-file tables are partitioned by contiguous row-group ranges. Each exchange uses a soft 1 GiB file-size target with a 5 GiB hard upload limit.
+
+The main distributed arm uses Snappy with a 122,880-row target. A paired arm uses uncompressed Parquet and the same target. Both settings are project choices. DuckDB chooses per-column encodings. Repeat at 0, 5 and 20 ms latency, then at matching latency with and without the configured bandwidth cap. Use `--read-cap-mib-s`, `--write-cap-mib-s` and `--bandwidth-scope` to record that cap. Compare paired query time with actual bytes and requests. A reversal in query ordering brackets a crossover between the measured conditions.
+
+For Q1, Q9, Q18 and Q21, a same-budget local pilot calibrates distributed launch delays of 0%, 25% and 50% of the observed local time. The suite records whether local and distributed work actually overlap. Additional diagnostic arms time range reads, CPU, encoding, uploads, manifest requests and local persistence. One arm downloads entire objects before timing local decoding; its transfer volume can differ from a normal range read. Report data objects, metadata, result publication, service processing and injected delays separately.
+
+## Scope of the results
+
+The workload is derived from TPC-H. Its results are not official TPC-H benchmark results and cannot be compared with published TPC-H results. Comparisons to DuckDB Scales itself require running that product under matched conditions. [TPC-H](https://www.tpc.org/tpch/) · [DuckLabs description of its system and measurements](https://ducklabs.com/news/2026/12/01/duckdb-scales)

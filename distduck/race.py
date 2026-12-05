@@ -1,6 +1,7 @@
 """First-complete query arbitration, with a separately cancellable local leg."""
 
 import json
+import math
 import multiprocessing as mp
 import queue
 import resource
@@ -9,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 
+from .ast import validate_query
 from .objects import ObjectStore
 from .planner import Planner
 from .runtime import StopFlag, Workers, engine, execute, mark_work
@@ -36,6 +38,7 @@ def local_leg(pipe, stop, statement, tables, folder, threads, memory, remote=Non
             db.interrupt()
 
         threading.Thread(target=interrupt, daemon=True).start()
+        validate_query(db, statement)
         bind_snapshot(db, tables)
         schema = [r[:2] for r in db.execute("DESCRIBE " + statement).fetchall()]
         if stop.is_set():
@@ -79,8 +82,15 @@ def race(
     timeout=300,
     stop=None,
     remote=None,
+    task_timeout=300,
 ):
-    if delay < 0 or timeout <= 0 or threads < workers + 1 or memory < 2 * workers:
+    if (
+        not all(map(math.isfinite, (delay, timeout, task_timeout)))
+        or delay < 0
+        or min(timeout, task_timeout) <= 0
+        or threads < workers + 1
+        or memory < 2 * workers
+    ):
         raise ValueError("invalid race delay or resource budget")
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -144,6 +154,7 @@ def race(
                 pool,
                 root / "distributed",
                 dist_stop,
+                timeout=task_timeout,
                 remote=exchange,
                 race_clock=root / "distributed-work-start",
                 exchange_codec="SNAPPY" if remote else None,

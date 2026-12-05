@@ -115,9 +115,12 @@ class ObjectStore:
 
     def snapshot(self, db, prefix):
         tables = {}
-        for key, size in self.objects(prefix.strip("/") + "/"):
+        prefix = prefix.strip("/")
+        for key, size in self.objects(prefix + "/" if prefix else ""):
+            if not prefix and key.startswith("runs/"):
+                continue
             if key.endswith(".parquet"):
-                relative = Path(key).relative_to(prefix.strip("/"))
+                relative = Path(key).relative_to(prefix)
                 table = relative.stem if len(relative.parts) == 1 else relative.parts[0]
                 target = tables.setdefault(table, {"files": [], "sizes": {}})
                 url = self.url(key)

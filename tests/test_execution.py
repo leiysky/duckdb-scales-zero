@@ -172,6 +172,17 @@ class ExecutionTest(unittest.TestCase):
             [i for lo, hi in ordered for i in range(lo, hi)], list(range(groups))
         )
 
+    def test_window_sees_all_input_lanes(self):
+        self.verify("SELECT row_number() OVER (ORDER BY k, v) AS n FROM t ORDER BY n")
+
+    def test_only_one_select_is_accepted(self):
+        with self.assertRaisesRegex(ValueError, "one SELECT"):
+            Planner(self.db, self.data, 2).compile("SELECT 1; SELECT 2")
+        with self.assertRaisesRegex(ValueError, "one SELECT"):
+            Planner(self.db, self.data, 2).compile(
+                "CREATE TEMP TABLE example(i INTEGER)"
+            )
+
     def test_distinct_and_null(self):
         self.verify("SELECT k, count(DISTINCT v) AS n FROM t GROUP BY k ORDER BY k")
 

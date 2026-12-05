@@ -1,9 +1,11 @@
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .ast import validate_query
 from .planner import Planner
 from .race import race
 from .runtime import Workers, engine, execute
@@ -23,6 +25,20 @@ def main():
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--memory-mb", type=int, default=4096)
+    p.add_argument(
+        "--task-timeout",
+        type=float,
+        default=300,
+        metavar="SECONDS",
+        help="deadline for each worker attempt (default 300)",
+    )
+    p.add_argument(
+        "--race-timeout",
+        type=float,
+        default=300,
+        metavar="SECONDS",
+        help="overall race deadline (default 300)",
+    )
     p.add_argument("--delay", type=float, default=3.0)
     p.add_argument(
         "--buckets",
@@ -34,7 +50,10 @@ def main():
     if (
         a.workers < 1
         or a.threads < a.workers
-        or a.memory_mb <= 0
+        or a.memory_mb < a.workers
+        or not all(map(math.isfinite, (a.task_timeout, a.race_timeout, a.delay)))
+        or min(a.task_timeout, a.race_timeout) <= 0
+        or a.delay < 0
         or (a.buckets is not None and a.buckets < 1)
     ):
         p.error("invalid worker, bucket or resource budget")
@@ -43,18 +62,27 @@ def main():
     stmt = a.sql.read_text().strip().removesuffix(";")
     with TemporaryDirectory() as scratch:
         db = engine(a.threads, a.memory_mb, scratch)
+        validate_query(db, stmt)
         tables = snapshot(db, a.snapshot)
         bind_snapshot(db, tables)
         start = time.monotonic()
         if a.mode == "race":
             result, report = race(
-                stmt, tables, a.run, a.workers, a.threads, a.memory_mb, a.delay
+                stmt,
+                tables,
+                a.run,
+                a.workers,
+                a.threads,
+                a.memory_mb,
+                a.delay,
+                timeout=a.race_timeout,
+                task_timeout=a.task_timeout,
             )
         else:
             plan = Planner(db, tables, a.workers, a.buckets).compile(stmt)
             pool = Workers(a.workers, a.threads, a.memory_mb, scratch)
             try:
-                data = execute(plan, pool, a.run)
+                data = execute(plan, pool, a.run, timeout=a.task_timeout)
                 result, _ = commit(
                     a.run / "result.json",
                     dict(

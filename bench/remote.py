@@ -30,6 +30,9 @@ def main():
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--memory-mb", type=int, default=4096)
+    ap.add_argument(
+        "--task-timeout", type=float, default=300, help="seconds per worker attempt"
+    )
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     store = ObjectStore(args.endpoint, args.bucket)
@@ -50,7 +53,9 @@ def main():
         pool.start_all()
         start = time.monotonic()
         plan = Planner(db, tables, args.workers).compile(args.sql.read_text())
-        data = execute(plan, pool, args.out / "work", remote=remote)
+        data = execute(
+            plan, pool, args.out / "work", remote=remote, timeout=args.task_timeout
+        )
         result, _ = store.commit(
             prefix + "/result.json", {k: data[k] for k in ("files", "schema")}
         )
