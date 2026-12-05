@@ -1,5 +1,5 @@
 """Use DuckDB's bound-plan SQL exporter and its own SQL parser/printer."""
-import copy
+
 import json
 
 
@@ -38,53 +38,61 @@ def flat(names):
 
 
 def fingerprint(tree):
-    return json.dumps(rewrite_clean(tree), sort_keys=True, separators=(',', ':'))
+    return json.dumps(rewrite_clean(tree), sort_keys=True, separators=(",", ":"))
 
 
 def rewrite_clean(x):
     if isinstance(x, list):
         return [rewrite_clean(v) for v in x]
     if isinstance(x, dict):
-        return {k: rewrite_clean(v) for k, v in x.items()
-                if k not in ('query_location', 'query_location_length', 'alias')}
+        return {
+            k: rewrite_clean(v)
+            for k, v in x.items()
+            if k not in ("query_location", "query_location_length", "alias")
+        }
     return x
 
 
 class Syntax:
     def __init__(self, db):
         self.db = db
-        self.template = self.parse('SELECT 0')
+        self.template = self.parse("SELECT 0")
         self.cache = {}
 
     def parse(self, sql):
-        data = json.loads(self.db.execute('SELECT json_serialize_sql(?)', [sql]).fetchone()[0])
-        if data['error'] or len(data['statements']) != 1:
-            raise ValueError(data.get('error_message', 'expected a single SELECT'))
-        return data['statements'][0]['node']
+        data = json.loads(
+            self.db.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0]
+        )
+        if data["error"] or len(data["statements"]) != 1:
+            raise ValueError(data.get("error_message", "expected a single SELECT"))
+        return data["statements"][0]["node"]
 
     def sql(self, node):
-        doc = {'error': False, 'statements': [{'node': node, 'named_params': []}]}
-        return self.db.execute('SELECT json_deserialize_sql(?)', [json.dumps(doc)]).fetchone()[0]
+        doc = {"error": False, "statements": [{"node": node, "named_params": []}]}
+        return self.db.execute(
+            "SELECT json_deserialize_sql(?)", [json.dumps(doc)]
+        ).fetchone()[0]
 
     def expression(self, expr, substitutions=None):
         def rename(n):
-            if substitutions and n.get('class'):
+            if substitutions and n.get("class"):
                 key = fingerprint(n)
                 if key in substitutions:
                     return substitutions[key]
-            if n.get('class') == 'COLUMN_REF' and len(n['column_names']) == 2:
-                return {**n, 'column_names': [flat(n['column_names'])]}
+            if n.get("class") == "COLUMN_REF" and len(n["column_names"]) == 2:
+                return {**n, "column_names": [flat(n["column_names"])]}
+
         tree = rewrite(expr, rename)
-        tree['alias'] = ''
+        tree["alias"] = ""
         key = fingerprint(tree)
         if key not in self.cache:
-            sql = self.sql({**self.template, 'select_list': [tree]})
-            assert sql.startswith('SELECT ')
+            sql = self.sql({**self.template, "select_list": [tree]})
+            assert sql.startswith("SELECT ")
             self.cache[key] = sql[7:]
         return self.cache[key]
 
     def expr(self, sql):
-        return self.parse('SELECT ' + sql)['select_list'][0]
+        return self.parse("SELECT " + sql)["select_list"][0]
 
     def bound_sql(self, sql):
-        return self.db.execute('EXPLAIN (SQL) ' + sql).fetchone()[1]
+        return self.db.execute("EXPLAIN (SQL) " + sql).fetchone()[1]

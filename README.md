@@ -1,0 +1,48 @@
+# Distributed DuckDB reference
+
+This project reconstructs a distributed DuckDB architecture from public descriptions. It contains independent implementation choices, and measurements apply only to this implementation.
+
+A coordinator takes one read-only SQL statement, obtains its optimized logical plan through DuckDB 2.0.1's C++ SQL exporter, and compiles the exported syntax tree into self-contained worker SQL. Workers are independent DuckDB processes. A worker sees only the frozen input files and the committed outputs it needs. The first milestone uses shared local files with object-store commit semantics.
+
+## Run a query
+
+Use Python 3.11 or newer and install this directory with `python -m pip install -e .`. Create a snapshot from a directory containing one Parquet file per table. Preparation checks both directions with `EXCEPT ALL` and writes the original and generated file hashes. Keep the resulting files immutable for the duration of all queries.
+
+```sh
+python bench/prepare.py /data/original /data/sf10
+distduck /data/sf10 q1.sql runs/q1 --workers 4 --threads 8 --memory-mb 4096 --print-rows
+distduck /data/sf10 q1.sql runs/q1-race --mode race --delay 3
+```
+
+A query refers to snapshot tables by directory name. Each command creates a new run directory. The coordinator publishes a complete result through `result.json`. Each manifest identifies the files and their logical schema. Use `--print-rows` for interactive inspection. The result reader restores 128-bit integers from exact text because DuckDB's built-in Parquet writer otherwise converts them to doubles. A distributed run also writes its stage plan, per-task input list, worker PID, attempts, committed output objects, counts and timing to the run directory. Keep standalone runs when investigating them; the benchmark harness reclaims data after validation.
+
+## Public design and reconstruction choices
+
+|Origin|Behavior|
+|---|---|
+|原文写明 · Public design|A coordinator cuts an optimized logical plan into stages. Workers plan and execute a self-contained SQL task over input files. Shared object storage carries stage outputs.|
+|原文写明 · Public design|Grouped aggregation computes local partials, partitions by group key, and combines each bucket. At-least-once tasks retry independently and the first successful commit wins. A local copy of the query starts first and races a delayed distributed copy.|
+|我们推测 · Reference implementation|The coordinator calls `EXPLAIN (SQL)`, which uses DuckDB's native logical-plan SQL exporter. DuckDB's own parser and printer handle binding-preserving expressions. Operators are classified by their SQL semantics. Source names, query IDs and reference results do not select implementations. Unsupported plan shapes raise errors.|
+|我们推测 · Reference implementation|A stage starts when its producers have committed every logical task. Independent branches may overlap. Scan work is split over a fixed file list. Workers process the largest ready tasks first; same-key skew can still leave a single long task. Bucket count defaults to worker count. `--buckets` permits a separate skew experiment.|
+|我们推测 · Reference implementation|Compatible equijoin inputs share the same typed hash partitioning. A nullable MARK join can require knowledge of NULLs outside a bucket, so its build side is replicated. A null-safe equality key permits partitioning. Non-equality scalar comparisons broadcast the single row. A full outer join without suitable keys gathers both sides. Global order and LIMIT gather the projected result.|
+|我们推测 · Reference implementation|Each attempt writes immutable Parquet objects in its own directory. A completely written manifest is fsynced and hard-linked into the common task key with create-if-absent semantics. Competing attempts have independent output paths. Only a winning manifest is consumed. A worker lost after commit can be acknowledged from the stored manifest. A failed task has three attempts; SQL errors surface immediately.|
+|我们推测 · Reference implementation|Race delay defaults to three seconds. Both paths share one aggregate thread and memory budget. The coordinator commits the first complete result, interrupts the losing work and retires its processes. The run records result-commit and process-retirement times separately. The local-only and force-distributed benchmarks use the full budget in separate trials.|
+
+The DuckLabs article describes aggregation, inter-stage communication, speculation and retry. Its published results concern its own system, hardware and data. [Architecture and query lifecycle](https://ducklabs.com/news/2026/12/01/duckdb-scales) · [DuckDB announcement](https://duckdb.org/2026/12/01/duckdb-scales)
+
+## Reproduce M1
+
+The `queries.json` input is a mapping from query names to SQL. Use the SF10 suite and typed oracles from benchmark #39 (Q11 threshold 0.00001 with deterministic ties). The eight original Parquet files, multi-file snapshot and SQL stay frozen across topologies. CPU and memory limits apply uniformly across queries. DuckDB optimizer settings use the defaults.
+
+```sh
+python bench/rebind.py /data/sf10 queries.json runs/rebind
+python bench/check.py /data/sf10 queries.json runs/check --workers 1 2 4
+python bench/paired.py /data/sf10 queries.json /data/oracle runs/paired
+python bench/evidence.py runs/paired runs/evidence --paired
+python bench/sensitivity.py /data/original /data/sf10 queries.json /data/oracle runs/sensitivity
+python -m unittest discover -s tests -v
+```
+
+The timing harness runs four fixed-seed counterbalanced blocks, consuming every result and checking each against the independent oracle. First and second executions share a session within one arm. OS file cache eviction is not attempted. Process setup is recorded separately. A second pass with the same distributed stage graph and zero input rows measures scheduling and exchange overhead. This sample includes SQL compilation inside workers and empty object commits. Data-dependent overhead can be larger.
+
+M2 adds a shared S3-compatible service and latency injection. M3 measures multi-node scalability and worker loss once resources are available.

@@ -1,4 +1,5 @@
 """Filesystem implementation of immutable objects and create-if-absent commits."""
+
 import json
 import os
 import uuid
@@ -10,9 +11,9 @@ from .ast import ident, literal
 def commit(path, record):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name('.' + uuid.uuid4().hex)
+    tmp = path.with_name("." + uuid.uuid4().hex)
     try:
-        with tmp.open('x') as f:
+        with tmp.open("x") as f:
             json.dump(record, f)
             f.flush()
             os.fsync(f.fileno())
@@ -33,19 +34,24 @@ def commit(path, record):
 def integer_wire_projection(relation, schema, reading=False):
     # Parquet has no primitive for DuckDB's full signed/unsigned 128-bit range.
     # DECIMAL(38,0) cannot represent their extremes either.
-    casts = [f"CAST({ident(name)} AS {typ if reading else 'VARCHAR'}) AS {ident(name)}"
-             for name, typ in schema if typ in ('HUGEINT', 'UHUGEINT')]
+    casts = [
+        f"CAST({ident(name)} AS {typ if reading else 'VARCHAR'}) AS {ident(name)}"
+        for name, typ in schema
+        if typ in ("HUGEINT", "UHUGEINT")
+    ]
     if not casts:
         return relation
-    return '(SELECT * REPLACE (' + ', '.join(casts) + ') FROM ' + relation + ')'
+    return "(SELECT * REPLACE (" + ", ".join(casts) + ") FROM " + relation + ")"
 
 
 def files_sql(files, schema):
     if files:
-        paths = ','.join(literal(f) for f in files)
-        return integer_wire_projection(f'read_parquet([{paths}], hive_partitioning=false)',schema,reading=True)
-    columns = ', '.join(f'CAST(NULL AS {typ}) AS {ident(name)}' for name, typ in schema)
-    return f'(SELECT {columns} WHERE false)'
+        paths = ",".join(literal(f) for f in files)
+        return integer_wire_projection(
+            f"read_parquet([{paths}], hive_partitioning=false)", schema, reading=True
+        )
+    columns = ", ".join(f"CAST(NULL AS {typ}) AS {ident(name)}" for name, typ in schema)
+    return f"(SELECT {columns} WHERE false)"
 
 
 def snapshot(db, root):
@@ -53,16 +59,23 @@ def snapshot(db, root):
     for folder in sorted(Path(root).resolve().iterdir()):
         if not folder.is_dir():
             continue
-        files = sorted(str(p) for p in folder.glob('*.parquet'))
+        files = sorted(str(p) for p in folder.glob("*.parquet"))
         if files:
-            schema = [tuple(row[:2]) for row in db.execute('DESCRIBE FROM ' + files_sql(files, [])).fetchall()]
-            tables[folder.name] = {'files': files, 'schema': schema}
+            schema = [
+                tuple(row[:2])
+                for row in db.execute(
+                    "DESCRIBE FROM " + files_sql(files, [])
+                ).fetchall()
+            ]
+            tables[folder.name] = {"files": files, "schema": schema}
     if not tables:
-        raise ValueError(f'no table directories containing Parquet in {root}')
+        raise ValueError(f"no table directories containing Parquet in {root}")
     return tables
 
 
 def bind_snapshot(db, tables):
     for name, table in tables.items():
-        db.execute(f'CREATE OR REPLACE TEMP VIEW {ident(name)} AS SELECT * FROM ' +
-                   files_sql(table['files'], table['schema']))
+        db.execute(
+            f"CREATE OR REPLACE TEMP VIEW {ident(name)} AS SELECT * FROM "
+            + files_sql(table["files"], table["schema"])
+        )
