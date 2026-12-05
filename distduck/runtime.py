@@ -7,6 +7,7 @@ import multiprocessing as mp
 import os
 import resource
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -45,7 +46,32 @@ def mark_work(path, stamp):
         pass
 
 
+def peak_rss_bytes():
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return rss if sys.platform == "darwin" else rss * 1024
+
+
 def run_attempt(db, job):
+    remote = job.get("remote")
+    if not remote:
+        return execute_attempt(db, job, None)
+    tag = job.get("attempt_tag")
+    store = ObjectStore(remote["endpoint"], remote["bucket"], tag)
+    if not tag:
+        return execute_attempt(db, job, store)
+    # DuckDB applies the header to HTTP reads within this anonymous benchmark bucket.
+    db.execute(
+        "CREATE TEMPORARY SECRET dd_attempt (TYPE HTTP, SCOPE ?, "
+        "EXTRA_HTTP_HEADERS map(['x-goose-attempt'], [?]))",
+        [store.url(), tag],
+    )
+    try:
+        return execute_attempt(db, job, store)
+    finally:
+        db.execute("DROP TEMPORARY SECRET dd_attempt")
+
+
+def execute_attempt(db, job, store):
     stage, task = job["stage"], job["task"]
     base = Path(job["root"]) / f"s={stage['id']}" / f"t={task}"
     attempt = uuid.uuid4().hex
@@ -79,7 +105,6 @@ def run_attempt(db, job):
             f"COPY ({sql}) TO ? (FORMAT parquet, RETURN_STATS{flags})", [str(dest)]
         ).fetchall()
     remote = job.get("remote")
-    store = ObjectStore(remote["endpoint"], remote["bucket"]) if remote else None
     upload_seconds = 0.0
     buckets = [[] for _ in range(stage["buckets"])]
     for path, count, size, _, _, partition, _ in rows:
@@ -112,9 +137,12 @@ def run_attempt(db, job):
         buckets=buckets,
         inputs=job["inputs"],
         pid=os.getpid(),
+        peak_rss_bytes=peak_rss_bytes(),
         started=start,
         finished=time.monotonic(),
     )
+    if job.get("attempt_tag"):
+        data["attempt_tag"] = job["attempt_tag"]
     if "node" in job:
         data["node"] = job["node"]
         data["lease"] = job["lease"]
@@ -149,7 +177,8 @@ def run_attempt(db, job):
 
 
 def worker_loop(pipe, cancel, threads, memory_mb, scratch):
-    db = engine(threads, memory_mb, Path(scratch) / f"spill-{os.getpid()}")
+    spill = Path(scratch) / f"spill-{os.getpid()}"
+    db = engine(threads, memory_mb, spill)
 
     def interrupt():
         cancel.wait()
@@ -163,6 +192,12 @@ def worker_loop(pipe, cancel, threads, memory_mb, scratch):
         job = pipe.recv()
         if job is None:
             return
+        if job == "reset_engine":
+            db.close()
+            db = engine(threads, memory_mb, spill)
+            active_settings = defaults
+            pipe.send(("reset_engine", os.getpid(), peak_rss_bytes()))
+            continue
         try:
             settings = {**defaults, **job.get("settings", {})}
             if settings != active_settings:
@@ -242,6 +277,28 @@ class Workers:
                 pending.remove(pipe)
         self.idle = set(self.slots)
 
+    def reset_engines(self):
+        """Reset idle connections outside query timing, keeping each worker process alive."""
+        pending = set(self.slots)
+        for pipe in pending:
+            pipe.send("reset_engine")
+        peaks = {}
+        end = time.monotonic() + 30
+        while pending:
+            active = wait(pending, timeout=max(0, end - time.monotonic()))
+            if not active:
+                raise TimeoutError("workers did not confirm engine reset")
+            for pipe in active:
+                message = pipe.recv()
+                if message[0] == "ready":
+                    continue  # A replacement worker can still have its startup event queued.
+                if message[:2] != ("reset_engine", self.slots[pipe].pid):
+                    raise RuntimeError("unexpected response during worker engine reset")
+                peaks[str(message[1])] = message[2]
+                pending.remove(pipe)
+        self.idle = set(self.slots)
+        return peaks
+
     def events(self, timeout):
         return wait(list(self.slots), timeout=timeout)
 
@@ -305,6 +362,7 @@ def execute(
     root.mkdir(parents=True, exist_ok=False)
     identity = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
     (root / "plan.json").write_text(json.dumps(plan, indent=2))
+    run_id = uuid.uuid4().hex
     stages, refs = plan["stages"], plan["refs"]
     inputs = {
         s["id"]: sorted({int(i) for i in INPUT.findall(s["sql"])}) for s in stages
@@ -315,6 +373,11 @@ def execute(
     revoked_before_commit = set()
     # A reused pool has already emitted its ready messages in an earlier query.
     ready.update(getattr(pool, "idle", set()))
+
+    def attempt_fields(key):
+        if remote and remote.get("tag_attempts"):
+            return {"attempt_tag": f"{run_id}/{key[0]}/{key[1]}/{attempts[key]}"}
+        return {}
 
     def complete(key, data):
         committed[key] = data
@@ -421,6 +484,7 @@ def execute(
                 raise RuntimeError(f"task {key} exhausted three attempts")
             if fault and key == tuple(fault[:2]) and attempts[key] == 1:
                 job["fault"] = fault[2]
+            job.update(attempt_fields(key))
             pipe = ready.pop()
             busy[pipe] = (key, time.monotonic())
             try:
@@ -452,6 +516,7 @@ def execute(
                     stage=key[0],
                     task=key[1],
                     attempt=attempts[key],
+                    **attempt_fields(key),
                     pid=pool.slots[pipe].pid,
                     **(
                         {"node": pipe.name, "instance": pipe.instance}
@@ -536,6 +601,7 @@ def execute(
                 )
                 shutil.rmtree(attempt)
     report = dict(
+        run_id=run_id,
         orphan_bytes=orphan_bytes,
         trace=trace,
         tasks=list(committed.values()),

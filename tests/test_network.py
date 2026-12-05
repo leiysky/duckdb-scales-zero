@@ -34,10 +34,16 @@ def local_after_remote_upload(pipe, stop, sql, tables, folder, *args):
 
 
 class Objects(BaseHTTPRequestHandler):
-    """Only the PUT and manifest GET used by this one-stage fixture."""
+    """In-memory objects with Range reads and conditional manifest creation."""
 
     def log_message(self, *_):
         pass
+
+    def do_HEAD(self):
+        data = self.server.objects.get(unquote(self.path))
+        self.send_response(200 if data is not None else 404)
+        self.send_header("Content-Length", str(len(data or b"")))
+        self.end_headers()
 
     def do_PUT(self):
         store = self.server
@@ -74,7 +80,15 @@ class Objects(BaseHTTPRequestHandler):
                 data = ElementTree.tostring(root)
             else:
                 data = self.server.objects.get(unquote(self.path))
-        self.send_response(200 if data is not None else 404)
+        if data is not None and self.headers.get("Range"):
+            first, last = self.headers["Range"].removeprefix("bytes=").split("-")
+            start, end = int(first), int(last) if last else len(data) - 1
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+            data = data[start : end + 1]
+        else:
+            self.send_response(200 if data is not None else 404)
+        self.send_header("Content-Length", str(len(data or b"")))
         self.end_headers()
         if data is not None:
             self.wfile.write(data)
@@ -178,6 +192,83 @@ class NetworkExecution(unittest.TestCase):
             self.assertEqual(
                 db.execute("FROM read_parquet(?)", [str(path)]).fetchall(), [(17,)]
             )
+
+    def test_benchmark_worker_tags_and_phase_reset(self):
+        with duckdb.connect() as db:
+            path = self.root / "source.parquet"
+            db.execute(
+                "COPY (SELECT 17::INT AS answer) TO ? (FORMAT parquet)", [str(path)]
+            )
+        seen = []
+
+        def observe(handler, *_):
+            seen.append(
+                (
+                    handler.command,
+                    handler.path,
+                    handler.headers.get("Range"),
+                    handler.headers.get("If-None-Match"),
+                    handler.headers.get("x-goose-attempt"),
+                )
+            )
+
+        self.enterContext(patch.object(Objects, "log_request", observe))
+        source = "/bench/input/source.parquet"
+        self.store.objects[source] = path.read_bytes()
+        store = ObjectStore(self.remote["endpoint"], "bench")
+        self.plan["refs"] = [
+            dict(
+                files=[store.url("input/source.parquet")],
+                sizes={store.url("input/source.parquet"): path.stat().st_size},
+                schema=[["answer", "INTEGER"]],
+            )
+        ]
+        self.plan["stages"][0]["sql"] = "SELECT * FROM __dd_input_0__"
+        pool = Workers(1, 1, 128, self.root)
+        self.addCleanup(pool.close)
+        pool.start_all()
+        tags = set()
+        for phase in ("first", "warm"):
+            seen.clear()
+            result = execute(
+                self.plan,
+                pool,
+                self.root / ("query-" + phase),
+                remote=dict(self.remote, prefix="runs/" + phase, tag_attempts=True),
+            )
+            tag = result["trace"][0]["attempt_tag"]
+            self.assertNotIn(tag, tags)
+            tags.add(tag)
+            self.assertEqual(tag, result["run_id"] + "/0/0/1")
+            self.assertEqual(result["tasks"][0]["attempt_tag"], tag)
+            self.assertTrue(
+                any(m == "GET" and p == source and r for m, p, r, _, _ in seen)
+            )
+            self.assertTrue(any(m == "PUT" and c == "*" for m, _, _, c, _ in seen))
+            self.assertTrue(all(t == tag for _, _, _, _, t in seen), seen)
+            self.assertEqual(set(pool.reset_engines()), {str(pool.pids[0])})
+            self.answer(result)
+
+        seen.clear()
+        result = execute(
+            self.plan,
+            pool,
+            self.root / "recovery",
+            fault=(0, 0, "before_commit"),
+            remote=dict(self.remote, prefix="runs/recovery", tag_attempts=True),
+        )
+        trace = result["trace"]
+        self.assertEqual(
+            [(e["attempt"], e["status"]) for e in trace], [(1, "lost"), (2, "ok")]
+        )
+        self.assertEqual(
+            {t for method, p, r, _, t in seen if method == "GET" and p == source and r},
+            {e["attempt_tag"] for e in trace},
+        )
+        self.assertEqual(result["tasks"][0]["attempt_tag"], trace[1]["attempt_tag"])
+        self.assertTrue(
+            any(t is None and p.endswith("/commit.json") for _, p, _, _, t in seen)
+        )
 
     def test_heartbeats_during_slow_task(self):
         self.store.put_barrier = lambda _: time.sleep(1.8)

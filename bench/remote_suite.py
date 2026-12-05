@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import random
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -57,25 +58,59 @@ def counters(store, tables, source_prefix, run_prefix):
 
 def remove_run(store, prefix):
     # Finish pagination before deleting keys that could affect continuation.
-    for key, _ in list(store.objects(prefix + "/")):
+    objects = list(store.objects(prefix + "/"))
+    for key, _ in objects:
         store.request("DELETE", key)
+    return {"objects": len(objects), "bytes": sum(size for _, size in objects)}
+
+
+def memory_observation(folder, cgroup):
+    usage = shutil.disk_usage(folder)
+    result = {
+        "scratch_fs_used_bytes": usage.used,
+        "scratch_fs_capacity_bytes": usage.total,
+    }
+    if cgroup is not None:
+        for name in ("memory.current", "memory.max", "memory.peak", "memory.swap.max"):
+            result[name] = (cgroup / name).read_text().strip()
+        for name in ("memory.events", "memory.stat"):
+            result[name] = {
+                k: int(v)
+                for k, v in (
+                    line.split() for line in (cgroup / name).read_text().splitlines()
+                )
+            }
+    return result
 
 
 def run_case(a, store, tables, block, query, sql, workers, arm, delays):
     prefix = "runs/" + uuid.uuid4().hex
     root = a.out / f"{query}-w{workers}-b{block}-{arm}"
     root.mkdir()
-    db = engine(a.threads, a.memory_mb, root / "spill")
+    forced = arm in ("forced", "uncompressed", "profile", "profile-staged")
+    coordinator_mb = (
+        (getattr(a, "coordinator_mb", None) or a.memory_mb) if forced else a.memory_mb
+    )
+    cgroup = getattr(a, "cgroup_dir", None)
+
+    def open_coordinator():
+        db = engine(a.threads, coordinator_mb, root / "spill")
+        try:
+            bind_snapshot(db, tables)
+            return db
+        except BaseException:
+            db.close()
+            raise
+
+    db = open_coordinator()
     pool = None
     pending_cleanup = set()
     try:
-        bind_snapshot(db, tables)
         expected = json.loads(
             gzip.decompress((a.kit / "oracle" / (query + ".json.gz")).read_bytes()),
             object_hook=decode,
         )
         schema = [r[:2] for r in db.execute("DESCRIBE " + sql).fetchall()]
-        forced = arm in ("forced", "uncompressed", "profile", "profile-staged")
         codec = "UNCOMPRESSED" if arm == "uncompressed" else "SNAPPY"
         factory = worker_factory(a)
         if forced:
@@ -88,9 +123,13 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                 endpoint=store.endpoint,
                 bucket=store.bucket,
                 prefix=prefix + "/" + phase,
+                tag_attempts=True,
             )
             if getattr(a, "listen", None):
                 pending_cleanup.add(remote["prefix"])
+            if phase == "warm":
+                db = open_coordinator()
+            phase_start = memory_observation(root, cgroup)
             before = counters(store, tables, a.input_prefix, remote["prefix"])
             started = time.monotonic()
             metrics = {}
@@ -155,7 +194,21 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                 metrics["loser_remote_objects"] = len(objects)
                 metrics["loser_remote_stored_bytes"] = sum(size for _, size in objects)
             if forced:
-                metrics.update(exchange_codec=codec, row_group_target=122880)
+                metrics.update(
+                    exchange_codec=codec,
+                    row_group_target=122880,
+                    run_id=trace["run_id"],
+                )
+                metrics["failed_attempts"] = sum(
+                    e["status"] not in ("ok", "committed") for e in trace["trace"]
+                )
+                peaks = {}
+                for t in trace["tasks"]:
+                    if "peak_rss_bytes" not in t:
+                        continue  # Older network daemons may return manifests without RSS.
+                    label = f"{t['node']}/{t['pid']}" if "node" in t else str(t["pid"])
+                    peaks[label] = max(peaks.get(label, 0), t["peak_rss_bytes"])
+                metrics["worker_peak_rss_bytes"] = peaks
                 if (
                     phase == "warm"
                     and block == 0
@@ -173,7 +226,40 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                 ):
                     raise RuntimeError(f"{query}: invalid standalone race calibration")
                 delays[query] = metrics["commit"]
+            cleanup = {"before": memory_observation(root, cgroup)}
+            reset_error = None
+            if metrics.get("retirement_confirmed", True) and not getattr(
+                pool, "unconfirmed", None
+            ):
+                cleanup["removed"] = remove_run(store, remote["prefix"])
+                cleanup["remaining_objects"] = sum(
+                    1 for _ in store.objects(remote["prefix"] + "/")
+                )
+                if cleanup["remaining_objects"]:
+                    raise RuntimeError(
+                        "exchange prefix still contains objects after cleanup"
+                    )
+                pending_cleanup.discard(remote["prefix"])
+                if forced:
+                    # Output objects are durable and producers have retired. Preserve the local manifests.
+                    for folder in dest.glob("s=*/t=*/a=*"):
+                        shutil.rmtree(folder)
+                    if not getattr(pool, "network", False):
+                        try:
+                            peers = pool.reset_engines()
+                            cleanup["reset_worker_pids"] = sorted(peers)
+                            metrics["worker_peak_rss_bytes"].update(peers)
+                        except (OSError, EOFError, RuntimeError, TimeoutError) as error:
+                            reset_error = error
+                            cleanup["reset_error"] = (
+                                type(error).__name__ + ": " + str(error)
+                            )
+            db.close()
+            cleanup["after"] = memory_observation(root, cgroup)
             record = dict(
+                phase_start=phase_start,
+                cleanup=cleanup,
+                coordinator_mb=coordinator_mb,
                 query=query,
                 block=block,
                 arm=arm,
@@ -195,11 +281,10 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
             )
             with (a.out / "trials.jsonl").open("a") as f:
                 print(json.dumps(record), file=f)
-            if metrics.get("retirement_confirmed", True) and not getattr(
-                pool, "unconfirmed", None
-            ):
-                pending_cleanup.discard(remote["prefix"])
-                remove_run(store, remote["prefix"])
+            if reset_error is not None:
+                raise RuntimeError(
+                    "worker engine reset failed after verified query"
+                ) from reset_error
             print(query, workers, block, phase, arm, round(elapsed, 3), flush=True)
     finally:
         if pool:
@@ -249,6 +334,16 @@ def main():
     p.add_argument("--workers", nargs="+", type=int, default=[1, 2, 4])
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--memory-mb", type=int, default=4096)
+    p.add_argument(
+        "--coordinator-mb",
+        type=int,
+        help="coordinator engine budget in forced distributed arms",
+    )
+    p.add_argument(
+        "--cgroup-dir",
+        type=Path,
+        help="current cgroup v2 directory, to record phase memory counters",
+    )
     p.add_argument("--blocks", default=4, type=int)
     p.add_argument(
         "--task-timeout", type=float, default=300, help="seconds per worker attempt"
