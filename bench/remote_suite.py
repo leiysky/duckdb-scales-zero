@@ -8,7 +8,7 @@ import random
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode
 from urllib.request import urlopen
 
 from check import compare
@@ -26,19 +26,32 @@ def sha(blob):
     return hashlib.sha256(blob).hexdigest()
 
 
-def counters(endpoint, source_prefix, run_prefix):
-    counters_by_prefix = {}
-    for label, prefix in (("source", source_prefix), ("run", run_prefix)):
-        url = (
-            endpoint.rstrip("/")
-            + "/__stats?"
-            + urlencode(
-                {"prefix": (prefix.strip("/") + "/") if prefix.strip("/") else ""}
-            )
-        )
+def counters(store, tables, source_prefix, run_prefix):
+    def read(prefix):
+        url = store.endpoint.rstrip("/") + "/__stats?" + urlencode({"prefix": prefix})
         with urlopen(url, timeout=30) as response:
-            counters_by_prefix[label] = json.load(response)
-    return counters_by_prefix
+            return json.load(response)
+
+    source = source_prefix.strip("/")
+    run = run_prefix.strip("/") + "/"
+    if source and not run.startswith(source + "/"):
+        return {"source": read(source + "/"), "run": read(run)}
+
+    # A bucket-wide counter also includes the exchange. Restrict source reads to
+    # prefixes drawn from the frozen input files and count each prefix only once.
+    bucket_url = store.url()
+    keys = sorted(
+        {
+            unquote(url.removeprefix(bucket_url))
+            for table in tables.values()
+            for url in table["files"]
+        }
+    )
+    sources = {}
+    for key in keys:
+        if not any(key.startswith(prefix) for prefix in sources):
+            sources[key] = read(key)
+    return {"source_by_prefix": sources, "run": read(run)}
 
 
 def remove_run(store, prefix):
@@ -73,7 +86,7 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                 bucket=store.bucket,
                 prefix=prefix + "/" + phase,
             )
-            before = counters(store.endpoint, a.input_prefix, remote["prefix"])
+            before = counters(store, tables, a.input_prefix, remote["prefix"])
             started = time.monotonic()
             metrics = {}
             if forced:
@@ -125,7 +138,7 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                     "FROM " + files_sql(result["files"], result["schema"])
                 ).fetchall()
             elapsed = time.monotonic() - started
-            after = counters(store.endpoint, a.input_prefix, remote["prefix"])
+            after = counters(store, tables, a.input_prefix, remote["prefix"])
             if [(d[0], str(d[1])) for d in db.description] != schema:
                 raise ValueError(f"{query}: actual schema mismatch")
             worst = compare(expected, rows)
