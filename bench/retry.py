@@ -3,9 +3,9 @@
 import argparse
 import gzip
 import json
-from pathlib import Path
 import shutil
 import time
+from pathlib import Path
 
 from check import compare
 from paired import decode
