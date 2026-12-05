@@ -171,12 +171,16 @@ class Planner:
                 for x in (a, b)
             ):
                 continue
-            l, r = flat(a["column_names"]), flat(b["column_names"])
-            if l not in schemas[0]:
-                l, r = r, l
-            if l in schemas[0] and r in schemas[1] and schemas[0][l] == schemas[1][r]:
-                keys[0].append(ident(l))
-                keys[1].append(ident(r))
+            left_column, right_column = flat(a["column_names"]), flat(b["column_names"])
+            if left_column not in schemas[0]:
+                left_column, right_column = right_column, left_column
+            if (
+                left_column in schemas[0]
+                and right_column in schemas[1]
+                and schemas[0][left_column] == schemas[1][right_column]
+            ):
+                keys[0].append(ident(left_column))
+                keys[1].append(ident(right_column))
 
         def exchange(flow, side, columns):
             if columns and tuple(columns) == flow.keys and flow.lanes == self.buckets:
