@@ -1,0 +1,211 @@
+"""Execute dependent stages with leases on independent DuckDB worker processes."""
+import hashlib
+import json
+import multiprocessing as mp
+from multiprocessing.connection import wait
+import os
+from pathlib import Path
+import shutil
+import threading
+import time
+import uuid
+import duckdb
+
+from .planner import INPUT
+from .storage import commit, files_sql
+
+
+def engine(threads, memory_mb, scratch):
+    return duckdb.connect(config={'threads': threads, 'memory_limit': f'{memory_mb}MiB',
+                                  'temp_directory': str(scratch)})
+
+
+def run_attempt(db, job):
+    stage, task = job['stage'], job['task']
+    base = Path(job['root']) / f's={stage["id"]}' / f't={task}'
+    attempt = uuid.uuid4().hex
+    out = base / f'a={attempt}'
+    out.mkdir(parents=True)
+    sql = job['sql']
+    keys = stage['keys']
+    if keys:
+        sql = f'SELECT *, hash({", ".join(keys)}) % {stage["buckets"]} AS __dd_bucket FROM ({sql}) output'
+        dest, flags = out/'e=0', ', PARTITION_BY (__dd_bucket)'
+    else:
+        dest, flags = out/'b.parquet', ''
+    start = time.monotonic()
+    if job.get('fault') == 'before_data':
+        os._exit(73)
+    rows = db.execute(f'COPY ({sql}) TO ? (FORMAT parquet, RETURN_STATS{flags})', [str(dest)]).fetchall()
+    buckets = [[] for _ in range(stage['buckets'])]
+    for path, count, size, _, _, partition, _ in rows:
+        bucket = int(partition['__dd_bucket']) if keys else (task if stage['mode']=='keep' else 0)
+        buckets[bucket].append(dict(path=path, rows=count, bytes=size))
+    if job.get('fault') == 'before_commit':
+        os._exit(74)
+    data = dict(identity=job['identity'], stage=stage['id'], task=task, attempt=attempt, schema=stage['schema'],
+                buckets=buckets, inputs=job['inputs'], pid=os.getpid(), started=start, finished=time.monotonic())
+    winner, created = commit(base/'commit.json', data)
+    if winner['identity'] != job['identity']:
+        raise ValueError('task manifest belongs to a different plan/input')
+    if job.get('fault') == 'lost_ack':
+        os._exit(75)
+    return winner, created
+
+
+def worker(pipe, cancel, threads, memory_mb, scratch):
+    db = engine(threads, memory_mb, Path(scratch)/f'spill-{os.getpid()}')
+    def interrupt():
+        cancel.wait()
+        db.interrupt()
+    threading.Thread(target=interrupt, daemon=True).start()
+    pipe.send(('ready', os.getpid()))
+    while True:
+        job = pipe.recv()
+        if job is None:
+            return
+        try:
+            winner, created = run_attempt(db,job)
+            pipe.send(('ok', winner, created))
+        except Exception as e:
+            pipe.send(('error', type(e).__name__, str(e)))
+
+
+class Workers:
+    def __init__(self, n, threads, memory_mb, scratch):
+        if n < 1 or threads < n or memory_mb < n:
+            raise ValueError('insufficient aggregate worker budget')
+        self.ctx = mp.get_context('spawn')
+        self.cancel = self.ctx.Event()
+        self.args = (self.cancel, threads//n, memory_mb//n, str(scratch))
+        self.slots = {}
+        self.n = n
+        for _ in range(n):
+            self.spawn()
+
+    def spawn(self):
+        parent, child = self.ctx.Pipe()
+        proc = self.ctx.Process(target=worker, args=(child,*self.args))
+        proc.start()
+        child.close()
+        self.slots[parent] = proc
+
+    def drop(self, pipe):
+        proc = self.slots.pop(pipe)
+        if proc.is_alive():
+            proc.terminate()
+        proc.join()
+        pipe.close()
+
+    def close(self):
+        self.cancel.set()
+        for pipe in self.slots:
+            try:
+                pipe.send(None)
+            except (BrokenPipeError, OSError):
+                pass
+        for pipe, proc in list(self.slots.items()):
+            proc.join(0.4)
+            self.drop(pipe)
+
+
+def execute(plan, pool, root, stop=None, fault=None, timeout=300):
+    """A task is runnable when every producer on each input edge has committed."""
+    root = Path(root).resolve()
+    root.mkdir(parents=True,exist_ok=False)
+    identity = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    (root/'plan.json').write_text(json.dumps(plan,indent=2))
+    stages, refs = plan['stages'],plan['refs']
+    inputs = {s['id']: sorted({int(i) for i in INPUT.findall(s['sql'])}) for s in stages}
+    jobs = {(s['id'],task) for s in stages for task in range(s['tasks'])}
+    committed, attempts, ready, busy, trace = {}, {}, set(), {}, []
+    completed = set()
+    # A reused pool has already emitted its ready messages in an earlier query.
+    ready.update(getattr(pool, 'idle', set()))
+    def complete(key, data):
+        committed[key] = data
+        s, _ = key
+        if all((s,t) in committed for t in range(stages[s]['tasks'])):
+            completed.add(s)
+    def describe(key):
+        sid, tid = key
+        bound, source_ids, size = {}, [], 0
+        for rid in inputs[sid]:
+            ref = refs[rid]
+            if 'files' in ref:
+                paths = ref['files'][tid::stages[sid]['tasks']]
+                size += sum(Path(p).stat().st_size for p in paths)
+                source_ids.extend(paths)
+            else:
+                upstream = ref['stage']
+                chunks = []
+                for t in range(stages[upstream]['tasks']):
+                    win = committed[upstream,t]
+                    chunks.extend(win['buckets'][tid])
+                    source_ids.append(win['attempt'])
+                size += sum(r['bytes'] for r in chunks)
+                paths = [r['path'] for r in chunks]
+            bound[rid] = files_sql(paths, ref['schema'])
+        sql = INPUT.sub(lambda m: bound[int(m[1])],stages[sid]['sql'])
+        return dict(identity=identity, root=str(root),stage=stages[sid],task=tid,sql=sql,inputs=source_ids), size
+    waiting = set(jobs)
+    dispatch = {}
+    last_id = stages[-1]['id']
+    while len(committed) < len(jobs):
+        if stop and stop.is_set():
+            raise InterruptedError('query cancelled')
+        for key in list(waiting):
+            if all('files' in refs[r] or refs[r]['stage'] in completed for r in inputs[key[0]]):
+                dispatch[key] = describe(key)
+                waiting.remove(key)
+        while ready and dispatch:
+            key = max(dispatch,key=lambda k:(dispatch[k][1],-k[0],-k[1]))
+            job, _ = dispatch.pop(key)
+            attempts[key] = attempts.get(key,0)+1
+            if attempts[key]>3:
+                raise RuntimeError(f'task {key} exhausted three attempts')
+            if fault and key == tuple(fault[:2]) and attempts[key] == 1:
+                job['fault'] = fault[2]
+            pipe = ready.pop()
+            busy[pipe] = (key,time.monotonic())
+            pipe.send(job)
+        for pipe in wait(list(pool.slots),timeout=0.1):
+            try:
+                msg = pipe.recv()
+            except (EOFError,ConnectionError):
+                msg = ('lost',)
+            if msg[0]=='ready':
+                ready.add(pipe)
+                continue
+            key, start = busy.pop(pipe)
+            trace.append(dict(stage=key[0],task=key[1],attempt=attempts[key],pid=pool.slots[pipe].pid,
+                              status=msg[0],dispatch=start,ack=time.monotonic()))
+            if msg[0]=='ok':
+                complete(key,msg[1])
+                ready.add(pipe)
+            elif msg[0]=='lost':
+                pool.drop(pipe)
+                pool.spawn()
+                path = root/f's={key[0]}'/f't={key[1]}'/'commit.json'
+                if path.exists():
+                    data = json.loads(path.read_text())
+                    if data['identity']!=identity:
+                        raise ValueError('invalid recovered commit')
+                    complete(key,data)
+                else:
+                    waiting.add(key)
+            elif msg[1] == 'IOException':
+                ready.add(pipe)
+                waiting.add(key)
+            else:
+                raise RuntimeError(f'stage {key[0]} task {key[1]} {msg[1]}: {msg[2]}')
+        for pipe,(key,start) in list(busy.items()):
+            if time.monotonic()-start > timeout:
+                pool.slots[pipe].terminate()
+    assert not busy
+    pool.idle = ready
+    final = committed[last_id,0]
+    files = [r['path'] for r in final['buckets'][0]]
+    report = dict(trace=trace, tasks=list(committed.values()), files=files, schema=final['schema'])
+    (root/'trace.json').write_text(json.dumps(report))
+    return report
