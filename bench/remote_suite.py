@@ -32,7 +32,9 @@ def counters(endpoint, source_prefix, run_prefix):
         url = (
             endpoint.rstrip("/")
             + "/__stats?"
-            + urlencode({"prefix": prefix.rstrip("/") + "/"})
+            + urlencode(
+                {"prefix": (prefix.strip("/") + "/") if prefix.strip("/") else ""}
+            )
         )
         with urlopen(url, timeout=30) as response:
             counters_by_prefix[label] = json.load(response)
@@ -81,6 +83,7 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                     pool,
                     dest,
                     remote=remote,
+                    timeout=a.task_timeout,
                     exchange_codec=codec,
                     split_probe=arm.startswith("profile"),
                     stage_probe_reads=arm == "profile-staged",
@@ -115,6 +118,7 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                     a.memory_mb,
                     delay,
                     timeout=a.timeout,
+                    task_timeout=a.task_timeout,
                     remote=remote,
                 )
                 rows = db.execute(
@@ -210,6 +214,9 @@ def main():
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--memory-mb", type=int, default=4096)
     p.add_argument("--blocks", default=4, type=int)
+    p.add_argument(
+        "--task-timeout", type=float, default=300, help="seconds per worker attempt"
+    )
     p.add_argument("--timeout", default=3600, type=float)
     p.add_argument("--query", nargs="+")
     p.add_argument("--race-workers", type=int, default=4)

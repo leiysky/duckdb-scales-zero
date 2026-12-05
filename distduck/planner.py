@@ -283,7 +283,18 @@ class Planner:
                     aggs[fingerprint(call)] = call
         replacements = {}
         group_by = ""
-        if groups or aggs:
+        has_window = any(
+            node.get("class") == "WINDOW" for e in exprs for node in nodes(e)
+        )
+        if has_window:
+            # A window may span every input lane, including rows produced by GROUP BY.
+            if src.lanes > 1:
+                src = self.seal(src, "window input gather")
+            if groups:
+                group_by = " GROUP BY " + ", ".join(
+                    self.syntax.expression(e) for e in groups
+                )
+        elif groups or aggs:
             src, replacements, group_by = self.aggregate(src, groups, aggs)
         select = ", ".join(
             f"{self.syntax.expression(e, replacements)} AS {ident(name)}"

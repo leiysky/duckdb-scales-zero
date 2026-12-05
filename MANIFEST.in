@@ -1,0 +1,2 @@
+recursive-include bench *.py
+recursive-include docs *.md

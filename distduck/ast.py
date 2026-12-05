@@ -3,6 +3,12 @@
 import json
 
 
+def validate_query(db, sql):
+    statements = db.extract_statements(sql)
+    if len(statements) != 1 or statements[0].type.name != "SELECT":
+        raise ValueError("expected one SELECT statement")
+
+
 def ident(s):
     return '"' + s.replace('"', '""') + '"'
 
@@ -95,4 +101,5 @@ class Syntax:
         return self.parse("SELECT " + sql)["select_list"][0]
 
     def bound_sql(self, sql):
+        validate_query(self.db, sql)
         return self.db.execute("EXPLAIN (SQL) " + sql).fetchone()[1]

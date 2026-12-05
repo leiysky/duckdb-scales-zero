@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import multiprocessing as mp
 import os
 import resource
@@ -260,6 +261,8 @@ def execute(
     stage_probe_reads=False,
 ):
     """A task is runnable when every producer on each input edge has committed."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("task timeout must be positive and finite")
     if stage_probe_reads and not (remote and split_probe):
         raise ValueError("staged reads need a remote split probe")
     if exchange_codec not in (None, "SNAPPY", "UNCOMPRESSED"):

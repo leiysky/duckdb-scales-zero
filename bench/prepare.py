@@ -8,16 +8,14 @@ from pathlib import Path
 import duckdb
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("source", type=Path)
-    p.add_argument("dest", type=Path)
-    a = p.parse_args()
-    a.dest.mkdir(parents=True, exist_ok=False)
-    db = duckdb.connect()
+def prepare(db, source, dest):
+    files = sorted(source.glob("*.parquet"))
+    if not files:
+        raise ValueError(f"no Parquet source tables in {source}")
+    dest.mkdir(parents=True, exist_ok=False)
     manifest = {}
-    for file in sorted(a.source.glob("*.parquet")):
-        folder = a.dest / file.stem
+    for file in files:
+        folder = dest / file.stem
         db.execute(
             "COPY (SELECT * FROM read_parquet(?)) TO ? (FORMAT parquet, COMPRESSION zstd, ROW_GROUPS_PER_FILE 4)",
             [str(file), str(folder)],
@@ -37,11 +35,20 @@ def main():
         manifest[file.stem] = {}
         for f in [file, *sorted(folder.glob("*.parquet"))]:
             with f.open("rb") as stream:
-                manifest[file.stem][str(f)] = hashlib.file_digest(
-                    stream, "sha256"
-                ).hexdigest()
+                manifest[file.stem][
+                    file.name if f == file else str(f.relative_to(dest))
+                ] = hashlib.file_digest(stream, "sha256").hexdigest()
         print(file.stem, len(manifest[file.stem]) - 1, flush=True)
-    (a.dest / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("source", type=Path)
+    p.add_argument("dest", type=Path)
+    a = p.parse_args()
+    with duckdb.connect() as db:
+        prepare(db, a.source, a.dest)
 
 
 if __name__ == "__main__":

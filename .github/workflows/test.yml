@@ -1,0 +1,53 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: '3.11'
+          - os: macos-latest
+            python: '3.14'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install .
+      - run: python -m unittest discover -s tests -v
+      - name: Generate SF0.1 inputs and verify a two-worker query
+        shell: bash
+        run: |
+          python bench/make_inputs.py runs/smoke --sf 0.1
+          distduck runs/smoke/snapshot runs/smoke/statements/parquet/Q01.sql runs/query \
+            --workers 2 --threads 4 --memory-mb 1024
+          python - <<'PY'
+          import gzip
+          import json
+          from pathlib import Path
+
+          import duckdb
+          from distduck.storage import files_sql
+
+          result = json.loads(Path("runs/query/result.json").read_text())
+          with duckdb.connect() as db:
+              actual = db.sql("FROM " + files_sql(result["files"], result["schema"])).fetchall()
+          from sys import path
+          path.insert(0, "bench")
+          from check import compare
+          from paired import decode
+          with gzip.open("runs/smoke/oracle/Q01.json.gz", "rt") as f:
+              compare(json.load(f, object_hook=decode), actual)
+          PY
