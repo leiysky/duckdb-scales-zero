@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import threading
 import resource
+import shutil
 import time
 import uuid
 import duckdb
@@ -58,7 +59,7 @@ def run_attempt(db, job):
     return winner, created
 
 
-def worker(pipe, cancel, threads, memory_mb, scratch):
+def worker_loop(pipe, cancel, threads, memory_mb, scratch):
     db = engine(threads, memory_mb, Path(scratch)/f'spill-{os.getpid()}')
     def interrupt():
         cancel.wait()
@@ -76,13 +77,43 @@ def worker(pipe, cancel, threads, memory_mb, scratch):
             pipe.send(('error', type(e).__name__, str(e)))
 
 
+def worker(pipe, cancel, threads, memory_mb, scratch):
+    try:
+        worker_loop(pipe, cancel, threads, memory_mb, scratch)
+    finally:
+        stats = resource.getrusage(resource.RUSAGE_SELF)
+        metrics = dict(pid=os.getpid(),cpu=stats.ru_utime+stats.ru_stime,
+                       block_reads=stats.ru_inblock,block_writes=stats.ru_oublock)
+        (Path(scratch)/f'usage-{os.getpid()}.json').write_text(json.dumps(metrics))
+
+
+class StopFlag:
+    """One writer; a dead worker cannot strand another process in Event.set()."""
+    def __init__(self, ctx):
+        self.flag = ctx.RawValue('b', 0)
+
+    def set(self):
+        self.flag.value = 1
+
+    def is_set(self):
+        return bool(self.flag.value)
+
+    def wait(self):
+        while not self.is_set():
+            time.sleep(0.02)
+
+
 class Workers:
     def __init__(self, n, threads, memory_mb, scratch):
         if n < 1 or threads < n or memory_mb < n:
             raise ValueError('insufficient aggregate worker budget')
         self.ctx = mp.get_context('spawn')
-        self.cancel = self.ctx.Event()
-        self.args = (self.cancel, threads//n, memory_mb//n, str(scratch))
+        self.cancel = StopFlag(self.ctx)
+        self.scratch = Path(scratch)/('pool-'+uuid.uuid4().hex)
+        self.scratch.mkdir(parents=True)
+        self.usage = []
+        self.pids = []
+        self.args = (self.cancel, threads//n, memory_mb//n, str(self.scratch))
         self.slots = {}
         self.n = n
         for _ in range(n):
@@ -94,6 +125,7 @@ class Workers:
         proc.start()
         child.close()
         self.slots[parent] = proc
+        self.pids.append(proc.pid)
 
     def start_all(self):
         pending = set(self.slots)
@@ -125,6 +157,8 @@ class Workers:
         for pipe, proc in list(self.slots.items()):
             proc.join(0.4)
             self.drop(pipe)
+        self.usage = [json.loads(f.read_text()) for f in self.scratch.glob("usage-*.json")]
+        shutil.rmtree(self.scratch)
 
 
 def execute(plan, pool, root, stop=None, fault=None, timeout=300):
@@ -159,7 +193,7 @@ def execute(plan, pool, root, stop=None, fault=None, timeout=300):
                 chunks = []
                 for t in range(stages[upstream]['tasks']):
                     win = committed[upstream,t]
-                    chunks.extend(win['buckets'][tid])
+                    chunks.extend(win['buckets'][0 if ref.get('broadcast') else tid])
                     source_ids.append(win['attempt'])
                 size += sum(r['bytes'] for r in chunks)
                 paths = [r['path'] for r in chunks]
@@ -224,6 +258,12 @@ def execute(plan, pool, root, stop=None, fault=None, timeout=300):
     pool.idle = ready
     final = committed[last_id,0]
     files = [r['path'] for r in final['buckets'][0]]
-    report = dict(trace=trace, tasks=list(committed.values()), files=files, schema=final['schema'])
+    orphan_bytes = 0
+    for (sid,tid), data in committed.items():
+        for attempt in (root/f's={sid}'/f't={tid}').glob('a=*'):
+            if attempt.name != 'a='+data['attempt']:
+                orphan_bytes += sum(p.stat().st_size for p in attempt.rglob('*') if p.is_file())
+                shutil.rmtree(attempt)
+    report = dict(orphan_bytes=orphan_bytes,trace=trace, tasks=list(committed.values()), files=files, schema=final['schema'])
     (root/'trace.json').write_text(json.dumps(report))
     return report

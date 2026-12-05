@@ -8,7 +8,7 @@ import shutil
 import threading
 import time
 from .planner import Planner
-from .runtime import Workers, engine, execute
+from .runtime import StopFlag, Workers, engine, execute
 from .storage import bind_snapshot, commit, integer_wire_projection
 
 
@@ -48,7 +48,7 @@ def race(statement, tables, root, workers, threads, memory, delay=3, timeout=300
     root = Path(root).resolve()
     root.mkdir(parents=True,exist_ok=False)
     ctx = mp.get_context('spawn')
-    local_stop = ctx.Event()
+    local_stop = StopFlag(ctx)
     dist_stop = threading.Event()
     receiver,sender = ctx.Pipe(duplex=False)
     # Both paths together fit the query budget even while overlapping.
@@ -83,6 +83,7 @@ def race(statement, tables, root, workers, threads, memory, delay=3, timeout=300
         finally:
             if pool:
                 pool.close()
+                arm_usage["distributed"] = dict(workers=pool.usage, expected_pids=pool.pids)
     start = time.monotonic()
     local.start()
     sender.close()
@@ -134,6 +135,10 @@ def race(statement, tables, root, workers, threads, memory, delay=3, timeout=300
         if dist is not None:
             dist.join()
         retired_at = time.monotonic()-start
+        if won is None:
+            for name in ('local','distributed'):
+                if (root/name).exists():
+                    shutil.rmtree(root/name)
     loser = 'distributed' if won['arm']=='local' else 'local'
     loser_dir = root/loser
     loser_bytes = sum(p.stat().st_size for p in loser_dir.rglob('*') if p.is_file())

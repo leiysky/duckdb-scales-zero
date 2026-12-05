@@ -40,7 +40,7 @@ def summarize(folder, out, source_rows):
                     for i in range(stages[up]['tasks']):
                         m=wins[up,i]
                         inputs.extend(dict(**f,producer=f'S{up}/T{i}',attempt=m['attempt'])
-                                      for f in m['buckets'][t])
+                                      for f in m['buckets'][0 if ref.get('broadcast') else t])
             outputs=[dict(**f,bucket=b) for b,files in enumerate(actual['buckets']) for f in files]
             input_rows=sum(f['rows'] for f in inputs)
             output_rows=sum(f['rows'] for f in outputs)

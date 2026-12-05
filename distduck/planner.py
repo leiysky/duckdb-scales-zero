@@ -57,6 +57,11 @@ class Planner:
                                 mode=mode, buckets=lanes, keys=list(keys), schema=schema))
         return self.reference(dict(stage=idx, schema=schema), lanes, flow.keys if mode == "keep" else keys)
 
+    def broadcast(self, flow, kind, lanes):
+        output = self.seal(flow, f'{kind} broadcast', mode='broadcast')
+        self.refs[-1]['broadcast'] = True
+        return Flow(output.sql, lanes)
+
     def compile(self, statement):
         self.exported = self.syntax.bound_sql(statement)
         root = self.syntax.parse(self.exported)
@@ -118,7 +123,9 @@ class Planner:
             elif n:
                 yield n
         for c in conjuncts(condition):
-            if c['type'] not in ('COMPARE_EQUAL','COMPARE_NOT_DISTINCT_FROM') or kind == 'MARK':
+            if c['type'] not in ('COMPARE_EQUAL','COMPARE_NOT_DISTINCT_FROM'):
+                continue
+            if kind == 'MARK' and c['type'] != 'COMPARE_NOT_DISTINCT_FROM':
                 continue
             a,b = c['left'], c['right']
             if any(x.get('class') != 'COLUMN_REF' or len(x['column_names']) != 2 for x in (a,b)):
@@ -133,13 +140,22 @@ class Planner:
             if columns and tuple(columns) == flow.keys and flow.lanes == self.buckets:
                 return flow
             return self.seal(flow, f'{kind} {side} exchange', columns)
-        left = exchange(left, 'left', keys[0])
-        right = exchange(right, 'right', keys[1])
+        if keys[0]:
+            left = exchange(left, 'left', keys[0])
+            right = exchange(right, 'right', keys[1])
+        elif kind == 'FULL':
+            left = self.seal(left, 'FULL left gather')
+            right = self.seal(right, 'FULL right gather')
+        elif kind.startswith('RIGHT') or (kind=='INNER' and left.lanes==1 and right.lanes>1):
+            left = self.broadcast(left,kind,right.lanes)
+        else:
+            # Every probe sees the entire build, including NULL and the empty set.
+            right = self.broadcast(right,kind,left.lanes)
         cols = {'SEMI':'l.*','ANTI':'l.*','RIGHT_SEMI':'r.*','RIGHT_ANTI':'r.*',
                 'MARK':'l.*, __mark_join_marker'}.get(kind,'l.*, r.*')
         on = ' ON ' + self.syntax.expression(condition) if condition else ''
         join = f'JOIN BY (TYPE {kind})' if condition else 'CROSS JOIN'
-        output_keys = right.keys if kind.startswith('RIGHT') else left.keys
+        output_keys = right.keys if kind.startswith('RIGHT') or (not keys[0] and not left.keys) else left.keys
         return Flow(f'SELECT {cols} FROM ({left.sql}) l {join} ({right.sql}) r{on}', left.lanes,
                     () if kind == 'FULL' else output_keys)
 
