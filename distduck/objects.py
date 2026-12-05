@@ -117,7 +117,8 @@ class ObjectStore:
         tables = {}
         for key, size in self.objects(prefix.strip("/") + "/"):
             if key.endswith(".parquet"):
-                table = Path(key).parent.name
+                relative = Path(key).relative_to(prefix.strip("/"))
+                table = relative.stem if len(relative.parts) == 1 else relative.parts[0]
                 target = tables.setdefault(table, {"files": [], "sizes": {}})
                 url = self.url(key)
                 target["files"].append(url)
@@ -132,4 +133,9 @@ class ObjectStore:
                     "DESCRIBE FROM " + files_sql(table["files"], [])
                 ).fetchall()
             ]
+            if len(table["files"]) == 1:
+                table["row_groups"] = db.execute(
+                    "SELECT num_row_groups FROM parquet_file_metadata(?)",
+                    [table["files"][0]],
+                ).fetchone()[0]
         return tables

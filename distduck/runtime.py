@@ -29,6 +29,14 @@ def engine(threads, memory_mb, scratch):
     )
 
 
+def mark_work(path, stamp):
+    try:
+        with Path(path).open("x") as f:
+            f.write(str(stamp))
+    except FileExistsError:
+        pass
+
+
 def run_attempt(db, job):
     stage, task = job["stage"], job["task"]
     base = Path(job["root"]) / f"s={stage['id']}" / f"t={task}"
@@ -43,6 +51,8 @@ def run_attempt(db, job):
     else:
         dest, flags = out / "b.parquet", ""
     start = time.monotonic()
+    if job.get("race_clock"):
+        mark_work(job["race_clock"], start)
     usage = resource.getrusage(resource.RUSAGE_SELF)
     if job.get("fault") == "before_data":
         os._exit(73)
@@ -211,7 +221,9 @@ class Workers:
         shutil.rmtree(self.scratch)
 
 
-def execute(plan, pool, root, stop=None, fault=None, timeout=300, remote=None):
+def execute(
+    plan, pool, root, stop=None, fault=None, timeout=300, remote=None, race_clock=None
+):
     """A task is runnable when every producer on each input edge has committed."""
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -239,7 +251,27 @@ def execute(plan, pool, root, stop=None, fault=None, timeout=300, remote=None):
         for rid in inputs[sid]:
             ref = refs[rid]
             if "files" in ref:
-                paths = ref["files"][tid :: stages[sid]["tasks"]]
+                lanes = stages[sid]["tasks"]
+                if ref.get("row_groups") and len(ref["files"]) == 1 and lanes > 1:
+                    count = ref["row_groups"]
+                    # Contiguous, disjoint ranges. The virtual group number pushes down into Parquet stats.
+                    # Give earlier lanes the remainder so small dimension tables start immediately.
+                    width, extra = divmod(count, lanes)
+                    lo = tid * width + min(tid, extra)
+                    hi = lo + width + (tid < extra)
+                    path = ref["files"][0]
+                    if lo == hi:
+                        bound[rid] = files_sql([], ref["schema"])
+                    else:
+                        relation = files_sql([path], [])
+                        bound[rid] = (
+                            f"(SELECT * FROM {relation} WHERE "
+                            f"file_row_group_number >= {lo} AND file_row_group_number < {hi})"
+                        )
+                        size += ref["sizes"][path] * (hi - lo) // count
+                        source_ids.append(dict(path=path, first_group=lo, end_group=hi))
+                    continue
+                paths = ref["files"][tid::lanes]
                 size += sum(
                     ref["sizes"][p] if "sizes" in ref else Path(p).stat().st_size
                     for p in paths
@@ -264,6 +296,7 @@ def execute(plan, pool, root, stop=None, fault=None, timeout=300, remote=None):
             sql=sql,
             inputs=source_ids,
             remote=remote,
+            race_clock=race_clock,
         ), size
 
     waiting = set(jobs)

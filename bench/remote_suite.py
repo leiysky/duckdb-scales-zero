@@ -1,0 +1,246 @@
+"""Run one SF100 latency setting against the frozen snapshot and the shared service."""
+
+import argparse
+import gzip
+import hashlib
+import json
+import random
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+from check import compare
+from distduck.objects import ObjectStore
+from distduck.planner import Planner
+from distduck.race import race
+from distduck.runtime import Workers, engine, execute
+from distduck.storage import bind_snapshot, files_sql
+from paired import decode
+
+
+def sha(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def counters(endpoint, source_prefix, run_prefix):
+    counters_by_prefix = {}
+    for label, prefix in (("source", source_prefix), ("run", run_prefix)):
+        url = (
+            endpoint.rstrip("/")
+            + "/__stats?"
+            + urlencode({"prefix": prefix.rstrip("/") + "/"})
+        )
+        with urlopen(url, timeout=30) as response:
+            counters_by_prefix[label] = json.load(response)
+    return counters_by_prefix
+
+
+def remove_run(store, prefix):
+    # Finish pagination before deleting keys that could affect continuation.
+    for key, _ in list(store.objects(prefix + "/")):
+        store.request("DELETE", key)
+
+
+def run_case(a, store, tables, block, query, sql, workers, arm, delays):
+    prefix = "runs/" + uuid.uuid4().hex
+    root = a.out / f"{query}-w{workers}-b{block}-{arm}"
+    root.mkdir()
+    db = engine(a.threads, a.memory_mb, root / "spill")
+    pool = None
+    try:
+        bind_snapshot(db, tables)
+        expected = json.loads(
+            gzip.decompress((a.kit / "oracle" / (query + ".json.gz")).read_bytes()),
+            object_hook=decode,
+        )
+        schema = [r[:2] for r in db.execute("DESCRIBE " + sql).fetchall()]
+        if arm == "forced":
+            pool = Workers(workers, a.threads, a.memory_mb, root)
+            pool.start_all()
+        phases = ("first", "warm") if arm in ("single", "forced") else ("first",)
+        for phase in phases:
+            dest = root / phase
+            remote = dict(
+                endpoint=store.endpoint,
+                bucket=store.bucket,
+                prefix=prefix + "/" + phase,
+            )
+            before = counters(store.endpoint, a.input_prefix, remote["prefix"])
+            started = time.monotonic()
+            metrics = {}
+            if arm == "forced":
+                plan = Planner(db, tables, workers).compile(sql)
+                result = execute(plan, pool, dest, remote=remote)
+                result, _ = store.commit(
+                    remote["prefix"] + "/result.json",
+                    {k: result[k] for k in ("files", "schema")},
+                )
+                rows = db.execute(
+                    "FROM " + files_sql(result["files"], result["schema"])
+                ).fetchall()
+            elif arm == "single":
+                rows = db.execute(sql).fetchall()
+            else:
+                # Pilot reserves the same half-budget for an unlaunched second leg.
+                delay = (
+                    a.timeout
+                    if arm == "pilot"
+                    else delays[query] * float(arm.removeprefix("race-"))
+                )
+                result, metrics = race(
+                    sql,
+                    tables,
+                    dest,
+                    workers,
+                    a.threads,
+                    a.memory_mb,
+                    delay,
+                    timeout=a.timeout,
+                    remote=remote,
+                )
+                rows = db.execute(
+                    "FROM " + files_sql(result["files"], result["schema"])
+                ).fetchall()
+            elapsed = time.monotonic() - started
+            after = counters(store.endpoint, a.input_prefix, remote["prefix"])
+            if [(d[0], str(d[1])) for d in db.description] != schema:
+                raise ValueError(f"{query}: actual schema mismatch")
+            worst = compare(expected, rows)
+            if arm == "pilot":
+                if (
+                    metrics["winner"] != "local"
+                    or metrics["distributed_start"] is not None
+                ):
+                    raise RuntimeError(f"{query}: invalid standalone race calibration")
+                delays[query] = metrics["commit"]
+            record = dict(
+                query=query,
+                block=block,
+                arm=arm,
+                workers=workers,
+                phase=phase,
+                elapsed=elapsed,
+                rows=len(rows),
+                max_error=worst,
+                source_prefix=a.input_prefix,
+                run_prefix=remote["prefix"],
+                delay_ms=a.latency_ms,
+                verified=True,
+                before=before,
+                after=after,
+                **metrics,
+            )
+            with (a.out / "trials.jsonl").open("a") as f:
+                print(json.dumps(record), file=f)
+            print(query, workers, block, phase, arm, round(elapsed, 3), flush=True)
+    finally:
+        if pool:
+            pool.close()
+        db.close()
+        remove_run(store, prefix)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    for name in ("endpoint", "bucket", "input_prefix"):
+        p.add_argument(name)
+    for name in ("kit", "out"):
+        p.add_argument(name, type=Path)
+    p.add_argument(
+        "--latency-ms",
+        required=True,
+        type=float,
+        help="service startup setting, recorded as supplied",
+    )
+    p.add_argument("--workers", nargs="+", type=int, default=[1, 2, 4])
+    p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--memory-mb", type=int, default=4096)
+    p.add_argument("--blocks", default=4, type=int)
+    p.add_argument("--timeout", default=3600, type=float)
+    p.add_argument("--query", nargs="+")
+    p.add_argument("--race-workers", type=int, default=4)
+    p.add_argument("--race-query", nargs="*", default=["Q01", "Q09", "Q18", "Q21"])
+    a = p.parse_args()
+    a.out.mkdir(parents=True, exist_ok=False)
+    store = ObjectStore(a.endpoint, a.bucket)
+    db = engine(1, 512, a.out / "setup")
+    try:
+        tables = store.snapshot(db, a.input_prefix)
+    finally:
+        db.close()
+    manifest = json.loads((a.kit / "data-manifest.json").read_text())["tables"]
+    if set(manifest) != set(tables):
+        raise ValueError("service and frozen snapshot have different table names")
+    for name, t in tables.items():
+        ref = manifest[name]
+        if (
+            len(t["files"]) != 1
+            or t["row_groups"] != ref["row_groups"]
+            or sum(t["sizes"].values()) != ref["bytes"]
+        ):
+            raise ValueError(
+                f"{name}: service input layout differs from the frozen manifest"
+            )
+    suite = json.loads((a.kit / "queries.json").read_text())
+    hashes = json.loads((a.kit / "statements/sha256.json").read_text())
+    requested = a.query or sorted(suite)
+    receipts = json.loads((a.kit / "oracle/provenance.json").read_text())
+    for q in requested:
+        receipt = receipts[q]
+        payload = gzip.decompress((a.kit / "oracle" / (q + ".json.gz")).read_bytes())
+        if (
+            sha(payload) != receipt["payload_sha256"]
+            or receipt["sql_sha256"] != hashes[q]["sql_sha256"]
+        ):
+            raise ValueError(f"{q}: frozen answer fingerprint mismatch")
+        frozen = (a.kit / "statements/parquet" / (q + ".sql")).read_bytes()
+        if (
+            sha(suite[q].encode()) != hashes[q]["base_sql_sha256"]
+            or sha(frozen) != hashes[q]["sql_sha256"]
+        ):
+            raise ValueError(f"{q}: SQL fingerprint mismatch")
+    (a.out / "environment.json").write_text(
+        json.dumps(
+            dict(snapshot=tables, arguments=vars(a), sql=hashes), default=str, indent=2
+        )
+    )
+    delays = {}
+    racing = [q for q in a.race_query if q in requested]
+    for q in racing:
+        run_case(a, store, tables, -1, q, suite[q], a.race_workers, "pilot", delays)
+    for b in range(a.blocks):
+        jobs = [(q, w) for q in requested for w in a.workers]
+        random.Random(1717 + b).shuffle(jobs)
+        for q, w in jobs:
+            for arm in (
+                ("single", "forced")
+                if (int(q[1:]) + w + b) % 2
+                else ("forced", "single")
+            ):
+                run_case(a, store, tables, b, q, suite[q], w, arm, delays)
+        order = [(q, frac) for q in racing for frac in (0, 0.25, 0.5)]
+        random.Random(2971 + b).shuffle(order)
+        for q, frac in order:
+            run_case(
+                a, store, tables, b, q, suite[q], a.race_workers, f"race-{frac}", delays
+            )
+    records = [
+        json.loads(line) for line in (a.out / "trials.jsonl").read_text().splitlines()
+    ]
+    missing = [
+        q
+        for q in racing
+        if not any(
+            r["query"] == q and r.get("work_overlap_seconds", 0) > 0 for r in records
+        )
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Neither leg overlapped actual work for these queries: {missing}"
+        )
+
+
+if __name__ == "__main__":
+    main()

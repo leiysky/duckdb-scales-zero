@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import duckdb
-
 from distduck.planner import Planner
 from distduck.race import race
 from distduck.runtime import Workers, execute, run_attempt
@@ -143,6 +142,34 @@ class ExecutionTest(unittest.TestCase):
             ).fetchall()
             self.assertEqual([*values, None], [r[0] for r in actual])
             self.assertEqual(str(self.db.description[0][1]), typ)
+
+    def test_partition_single_source_file_by_row_group(self):
+        only = str((self.root / "single.parquet").resolve())
+        self.db.execute(
+            "COPY (SELECT i%7 AS k, i AS v FROM range(10241) t(i)) TO ? (FORMAT parquet, ROW_GROUP_SIZE 2048)",
+            [only],
+        )
+        groups = self.db.execute(
+            "SELECT num_row_groups FROM parquet_file_metadata(?)", [only]
+        ).fetchone()[0]
+        self.data = {
+            "t": dict(
+                files=[only],
+                schema=[("k", "BIGINT"), ("v", "BIGINT")],
+                sizes={only: Path(only).stat().st_size},
+                row_groups=groups,
+            )
+        }
+        bind_snapshot(self.db, self.data)
+        trace = self.verify(self.query, workers=4)
+        inputs = [
+            src for t in trace["tasks"] for src in t["inputs"] if isinstance(src, dict)
+        ]
+        ordered = sorted((src["first_group"], src["end_group"]) for src in inputs)
+        self.assertEqual(len(ordered), 4)
+        self.assertEqual(
+            [i for lo, hi in ordered for i in range(lo, hi)], list(range(groups))
+        )
 
     def test_distinct_and_null(self):
         self.verify("SELECT k, count(DISTINCT v) AS n FROM t GROUP BY k ORDER BY k")
