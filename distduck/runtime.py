@@ -51,6 +51,11 @@ def run_attempt(db, job):
         dest, flags = out / "e=0", ", PARTITION_BY (__dd_bucket)"
     else:
         dest, flags = out / "b.parquet", ""
+    if job.get("roll_exchange"):
+        # Leave ample space below the 5 GiB ceiling for the final row group.
+        flags += ", FILE_SIZE_BYTES '1GiB', PER_THREAD_OUTPUT FALSE"
+    if job.get("exchange_codec"):
+        flags += f", COMPRESSION {job['exchange_codec']}, ROW_GROUP_SIZE 122880"
     start = time.monotonic()
     if job.get("race_clock"):
         mark_work(job["race_clock"], start)
@@ -68,6 +73,7 @@ def run_attempt(db, job):
         ).fetchall()
     remote = job.get("remote")
     store = ObjectStore(remote["endpoint"], remote["bucket"]) if remote else None
+    upload_seconds = 0.0
     buckets = [[] for _ in range(stage["buckets"])]
     for path, count, size, _, _, partition, _ in rows:
         bucket = (
@@ -78,7 +84,9 @@ def run_attempt(db, job):
         if store:
             file = Path(path)
             key = remote["prefix"] + "/" + file.relative_to(job["root"]).as_posix()
+            upload_start = time.monotonic()
             path = store.upload(key, file)
+            upload_seconds += time.monotonic() - upload_start
             file.unlink()
         buckets[bucket].append(dict(path=path, rows=count, bytes=size))
     if job.get("fault") == "before_commit":
@@ -102,13 +110,22 @@ def run_attempt(db, job):
     if "probe_inputs" in job:
         data["samples"] = samples
     if store:
+        data["upload_seconds"] = upload_seconds
         key = (
             remote["prefix"]
             + "/"
             + (base / "commit.json").relative_to(job["root"]).as_posix()
         )
+        publish_start = time.monotonic()
         winner, created = store.commit(key, data)
+        published = time.monotonic()
         commit(base / "commit.json", winner)
+        # Client-side receipt is ephemeral. Recovery reads only the durable manifest.
+        winner = dict(
+            winner,
+            manifest_request_seconds=published - publish_start,
+            manifest_mirror_seconds=time.monotonic() - published,
+        )
     else:
         winner, created = commit(base / "commit.json", data)
     if winner["identity"] != job["identity"]:
@@ -239,8 +256,14 @@ def execute(
     remote=None,
     race_clock=None,
     split_probe=False,
+    exchange_codec=None,
+    stage_probe_reads=False,
 ):
     """A task is runnable when every producer on each input edge has committed."""
+    if stage_probe_reads and not (remote and split_probe):
+        raise ValueError("staged reads need a remote split probe")
+    if exchange_codec not in (None, "SNAPPY", "UNCOMPRESSED"):
+        raise ValueError("unsupported exchange codec")
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
     identity = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
@@ -265,6 +288,7 @@ def execute(
         sid, tid = key
         bound, source_ids, size = {}, [], 0
         probe_inputs = {}
+        probe_objects = {}
         for rid in inputs[sid]:
             ref = refs[rid]
             if "files" in ref:
@@ -307,10 +331,16 @@ def execute(
             if split_probe and "stage" in ref:
                 name = f"__dd_probe_input_{rid}"
                 probe_inputs[name] = bound[rid]
+                if stage_probe_reads:
+                    probe_objects[name] = (chunks, ref["schema"])
                 bound[rid] = name
         sql = INPUT.sub(lambda m: bound[int(m[1])], stages[sid]["sql"])
         return dict(
-            **({"probe_inputs": probe_inputs} if split_probe else {}),
+            **(
+                {"probe_inputs": probe_inputs, "probe_objects": probe_objects}
+                if split_probe
+                else {}
+            ),
             identity=identity,
             root=str(root),
             stage=stages[sid],
@@ -319,6 +349,8 @@ def execute(
             inputs=source_ids,
             remote=remote,
             race_clock=race_clock,
+            exchange_codec=exchange_codec if sid != last_id else None,
+            roll_exchange=bool(remote) and sid != last_id,
         ), size
 
     waiting = set(jobs)

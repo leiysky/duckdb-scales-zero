@@ -48,6 +48,7 @@ def local_leg(pipe, stop, statement, tables, folder, threads, memory, remote=Non
         db.execute(
             "COPY (SELECT * FROM " + wire + ") TO ? (FORMAT parquet)", [str(dest)]
         )
+        mark_work(path / "sql-end", time.monotonic())
         output = str(dest)
         if remote:
             store = ObjectStore(remote["endpoint"], remote["bucket"])
@@ -145,6 +146,7 @@ def race(
                 dist_stop,
                 remote=exchange,
                 race_clock=root / "distributed-work-start",
+                exchange_codec="SNAPPY" if remote else None,
             )
             mark_work(root / "distributed-work-end", time.monotonic())
             events.put(("distributed", {k: data[k] for k in ("files", "schema")}, None))
@@ -234,13 +236,14 @@ def race(
         for name, path in (
             ("local_work_start", "local/work-start"),
             ("local_work_end", "local/work-end"),
+            ("local_sql_end", "local/sql-end"),
             ("distributed_work_start", "distributed-work-start"),
             ("distributed_work_end", "distributed-work-end"),
         )
     }
     # Bound overlap by the winner publication; do not count loser retirement.
     starts = [clocks["local_work_start"], clocks["distributed_work_start"]]
-    ends = [clocks["local_work_end"], clocks["distributed_work_end"], committed_at]
+    ends = [clocks["local_sql_end"], clocks["distributed_work_end"], committed_at]
     overlap = (
         max(0, min(x for x in ends if x is not None) - max(starts))
         if all(x is not None for x in starts) and not errors

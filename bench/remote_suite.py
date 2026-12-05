@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from check import compare
+from codec import footer_summary
 from paired import decode
 
 from distduck.objects import ObjectStore
@@ -57,10 +58,12 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
             object_hook=decode,
         )
         schema = [r[:2] for r in db.execute("DESCRIBE " + sql).fetchall()]
-        if arm == "forced":
+        forced = arm in ("forced", "uncompressed", "profile", "profile-staged")
+        codec = "UNCOMPRESSED" if arm == "uncompressed" else "SNAPPY"
+        if forced:
             pool = Workers(workers, a.threads, a.memory_mb, root)
             pool.start_all()
-        phases = ("first", "warm") if arm in ("single", "forced") else ("first",)
+        phases = ("first", "warm") if forced or arm == "single" else ("first",)
         for phase in phases:
             dest = root / phase
             remote = dict(
@@ -71,12 +74,25 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
             before = counters(store.endpoint, a.input_prefix, remote["prefix"])
             started = time.monotonic()
             metrics = {}
-            if arm == "forced":
+            if forced:
                 plan = Planner(db, tables, workers).compile(sql)
-                result = execute(plan, pool, dest, remote=remote)
+                result = execute(
+                    plan,
+                    pool,
+                    dest,
+                    remote=remote,
+                    exchange_codec=codec,
+                    split_probe=arm.startswith("profile"),
+                    stage_probe_reads=arm == "profile-staged",
+                )
+                trace = result
+                publish_start = time.monotonic()
                 result, _ = store.commit(
                     remote["prefix"] + "/result.json",
                     {k: result[k] for k in ("files", "schema")},
+                )
+                metrics["result_manifest_request_seconds"] = (
+                    time.monotonic() - publish_start
                 )
                 rows = db.execute(
                     "FROM " + files_sql(result["files"], result["schema"])
@@ -109,6 +125,23 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
             if [(d[0], str(d[1])) for d in db.description] != schema:
                 raise ValueError(f"{query}: actual schema mismatch")
             worst = compare(expected, rows)
+            if "winner" in metrics:
+                loser = "local" if metrics["winner"] == "distributed" else "distributed"
+                objects = list(store.objects(remote["prefix"] + "/" + loser + "/"))
+                metrics["loser_remote_objects"] = len(objects)
+                metrics["loser_remote_stored_bytes"] = sum(size for _, size in objects)
+            if forced:
+                metrics.update(exchange_codec=codec, row_group_target=122880)
+                if (
+                    phase == "warm"
+                    and block == 0
+                    and arm in ("forced", "uncompressed")
+                    and query in a.race_query
+                ):
+                    metrics["footer"] = footer_summary(
+                        db, trace["tasks"], plan["stages"][-1]["id"], codec
+                    )
+
             if arm == "pilot":
                 if (
                     metrics["winner"] != "local"
@@ -135,6 +168,7 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
             )
             with (a.out / "trials.jsonl").open("a") as f:
                 print(json.dumps(record), file=f)
+            remove_run(store, remote["prefix"])
             print(query, workers, block, phase, arm, round(elapsed, 3), flush=True)
     finally:
         if pool:
@@ -215,12 +249,15 @@ def main():
         jobs = [(q, w) for q in requested for w in a.workers]
         random.Random(1717 + b).shuffle(jobs)
         for q, w in jobs:
-            for arm in (
-                ("single", "forced")
-                if (int(q[1:]) + w + b) % 2
-                else ("forced", "single")
-            ):
+            arms = ["single", "forced", "uncompressed"]
+            if (int(q[1:]) + w + b) % 2:
+                arms.reverse()
+            offset = (int(q[1:]) + b // 2) % 3
+            for arm in arms[offset:] + arms[:offset]:
                 run_case(a, store, tables, b, q, suite[q], w, arm, delays)
+        for q in racing:
+            for arm in ("profile", "profile-staged"):
+                run_case(a, store, tables, b, q, suite[q], a.race_workers, arm, delays)
         order = [(q, frac) for q in racing for frac in (0, 0.25, 0.5)]
         random.Random(2971 + b).shuffle(order)
         for q, frac in order:

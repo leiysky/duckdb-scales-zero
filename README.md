@@ -68,3 +68,13 @@ PYTHONPATH=. python bench/remote_suite.py "$ENDPOINT" bench frozen/sf100 /path/t
 ```
 
 Standalone and forced trials alternate within four blocks. Speculation on Q1, Q9, Q18 and Q21 uses a same-budget local pilot to set launch delays at 0%, 25% and 50% of its completion time. The driver records worker task start, local start and winner publication on the common monotonic clock for this single-host experiment. It requires positive observed overlap for each selected query. Service counters capture partial loser uploads and shared source reads. The local loser byte count covers local temporary files. Cross-host timing needs coordinator-side observations.
+
+The main distributed arm writes Parquet with Snappy and a 122,880-row target. The paired sensitivity changes only the intermediate compression to UNCOMPRESSED. DuckDB selects physical per-column encodings. Both use a soft 1 GiB target per remote exchange object; the uploader enforces the service's 5 GiB limit on the finished object. The original SF100 inputs and final result encoding are identical in both arms. The article specifies file-based exchange through shared storage. The choice of Parquet, codec, row-group size and target file size is ours. [DuckLabs architecture](https://ducklabs.com/news/2026/12/01/duckdb-scales)
+
+The first block captures actual footer encodings, column-chunk compression and row-group sizes for the focus queries after the warm timing and counter snapshot. The local sensitivity can be reproduced with the following command.
+
+```sh
+PYTHONPATH=. python bench/codec.py /data/sf10 /fixture runs/codec
+```
+
+The separate diagnostic arms retain normal stage dependencies and use Snappy. One reads the usual HTTP ranges into temporary tables and reports the DuckDB reader's combined elapsed time, process CPU and I/O metrics. The other downloads complete exchange data objects into scratch files, then times local Parquet decoding and table construction. Its byte and request counts can differ from the normal range reader. Both report encoder/COPY time, client PUT time, per-task manifest-request time and the local manifest mirror separately. The service counter snapshots exclude footer inspection, object enumeration and cleanup. Separate intermediate data objects, stage metadata, final data and result manifests when aggregating calls. Combine service duration histograms only from raw bucket counts, keeping injected delay and real service processing separate.
