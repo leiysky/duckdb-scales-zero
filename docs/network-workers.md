@@ -4,7 +4,7 @@ A coordinator accepts one query at a time. Each worker daemon connects to it, ta
 
 All machines need the same project revision, DuckDB version, network access to the shared object service and its read/write permissions. Input tables, exchange files and the final result are objects in one bucket. The coordinator distributes SQL and object references over the control connection. A worker never needs access to a coordinator or peer filesystem. The coordinator records a local copy of the result manifest in its run directory.
 
-Every compiled plan captures the coordinator’s DuckDB `TimeZone`, `Calendar`, `default_order`, `default_null_order` and `default_collation`. Both local and remote workers apply these values before execution and record them in each task manifest. A task whose control message exceeds 32 MiB fails at dispatch.
+Each task inherits the coordinator’s DuckDB SQL settings for timezone, calendar, ordering, collation, division, floating-point operations, casts, binding and identifier handling. It also inherits Parquet source decoding options, including binary strings, NaN statistics and GeoParquet conversion. The task manifest records the exact settings, and local workers use the same path. Parquet exchanges carry typed SQL values, so binary results stay binary even when source bytes are read as strings. The allowlist in [storage.py](../distduck/storage.py) was checked against DuckDB 2.0.1 with ICU, JSON, Parquet and HTTPFS loaded. The supported query language is the built-in DuckDB SQL grammar over the frozen snapshot. Worker resource budgets, credentials, installed extensions and paths belong to each host. A task whose control message exceeds 32 MiB fails at dispatch.
 
 ## Start the daemons
 

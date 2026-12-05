@@ -139,7 +139,7 @@ class ObjectStore:
             table["schema"] = [
                 r[:2]
                 for r in db.execute(
-                    "DESCRIBE FROM " + files_sql(table["files"], [])
+                    "DESCRIBE FROM " + files_sql(table["files"], [], source=True)
                 ).fetchall()
             ]
             if len(table["files"]) == 1:

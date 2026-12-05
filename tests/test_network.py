@@ -22,7 +22,7 @@ from distduck.objects import ObjectError, ObjectStore
 from distduck.planner import Planner
 from distduck.race import local_leg, race
 from distduck.runtime import Workers, execute
-from distduck.storage import apply_settings
+from distduck.storage import apply_settings, session_settings
 
 
 def local_after_remote_upload(pipe, stop, sql, tables, folder, *args):
@@ -194,29 +194,42 @@ class NetworkExecution(unittest.TestCase):
             default_null_order="NULLS_FIRST",
             default_collation="nocase",
         )
-        sql = """SELECT DATE '2026-01-01' AS reference_day,
-                    TIMESTAMPTZ '2026-01-01 00:30:00+00'::DATE AS early_day,
-                    TIMESTAMPTZ '2026-01-01 18:30:00+00'::DATE AS late_day,
-                    current_setting('TimeZone') AS zone, current_setting('Calendar') AS calendar,
-                    current_setting('default_order') AS direction,
-                    current_setting('default_null_order') AS nulls,
-                    current_setting('default_collation') AS collation_name"""
+        settings.update(
+            integer_division=True,
+            ieee_floating_point_ops=False,
+            error_on_division_by_zero=False,
+            warnings_as_errors=True,
+            binary_as_string=True,
+        )
+        sql = """SELECT i, instant::DATE AS day, 7 / i AS quotient,
+                        TRY(1::DOUBLE / (i-1)) AS ratio
+                 FROM (VALUES (1, TIMESTAMPTZ '2026-01-01 00:30:00+00'),
+                              (2, TIMESTAMPTZ '2026-01-01 18:30:00+00')) AS t(i,instant)
+                 ORDER BY i ASC"""
         with duckdb.connect() as coordinator:
             apply_settings(coordinator, settings)
+            settings = session_settings(coordinator)
             expected = coordinator.execute(sql).fetchall()
             plan = Planner(coordinator, {}, 2).compile(sql)
-        # Run the compiled constant stage once on each slot to check both environments.
+        # Run the compiled, row-dependent expression on each registered slot.
         self.assertEqual(len(plan["stages"]), 1)
         plan["stages"][0].update(tasks=2, buckets=2, mode="keep")
         self.assertEqual(plan["settings"], settings)
         local = Workers(2, 2, 256, self.root)
         self.addCleanup(local.close)
         local.start_all()
-        for pool, folder, remote in [
-            (local, "local-query", None),
-            (self.pool, "remote-query", self.remote),
+        for pool, folder, remote, propagated in [
+            (local, "local-query", None, settings),
+            (self.pool, "remote-query", self.remote, settings),
+            (self.pool, "control", dict(self.remote, prefix="runs/control"), {}),
         ]:
-            result = execute(plan, pool, self.root / folder, remote=remote, timeout=15)
+            result = execute(
+                dict(plan, settings=propagated),
+                pool,
+                self.root / folder,
+                remote=remote,
+                timeout=15,
+            )
             self.assertEqual(len(result["tasks"]), 2)
             if remote:
                 self.assertEqual(
@@ -224,7 +237,7 @@ class NetworkExecution(unittest.TestCase):
                 )
             for task in result["tasks"]:
                 if remote:
-                    key = f"/bench/runs/test/s=0/t={task['task']}/commit.json"
+                    key = f"/bench/{remote['prefix']}/s=0/t={task['task']}/commit.json"
                     manifest = json.loads(self.store.objects[key])
                 else:
                     manifest = json.loads(
@@ -236,19 +249,26 @@ class NetworkExecution(unittest.TestCase):
                             / "commit.json"
                         ).read_text()
                     )
-                self.assertEqual(manifest["settings"], settings)
+                self.assertEqual(manifest["settings"], propagated)
                 path = manifest["buckets"][task["task"]][0]["path"]
                 if remote:
                     body = self.store.objects[unquote(urlsplit(path).path)]
                     path = self.root / "dates.parquet"
                     path.write_bytes(body)
                 with duckdb.connect() as reader:
-                    self.assertEqual(
-                        reader.execute(
-                            "FROM read_parquet(?, hive_partitioning=false)", [str(path)]
-                        ).fetchall(),
-                        expected,
-                    )
+                    rows = reader.execute(
+                        "FROM read_parquet(?, hive_partitioning=false)", [str(path)]
+                    ).fetchall()
+                if propagated:
+                    self.assertEqual(rows, expected)
+                else:
+                    # Without propagation, each daemon crosses a different UTC date boundary.
+                    changes = [
+                        i
+                        for i, (row, ref) in enumerate(zip(rows, expected))
+                        if row[1] != ref[1]
+                    ]
+                    self.assertEqual(changes, [1] if task["node"] == "first" else [0])
 
     def test_reconnect_after_short_control_response(self):
         truncated = threading.Event()

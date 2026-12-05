@@ -18,7 +18,13 @@ import duckdb
 from .diagnostic import split_copy
 from .objects import ObjectStore
 from .planner import INPUT
-from .storage import apply_settings, commit, files_sql, integer_wire_projection
+from .storage import (
+    apply_settings,
+    commit,
+    files_sql,
+    integer_wire_projection,
+    session_settings,
+)
 
 
 def engine(threads, memory_mb, scratch):
@@ -150,14 +156,15 @@ def worker_loop(pipe, cancel, threads, memory_mb, scratch):
         db.interrupt()
 
     threading.Thread(target=interrupt, daemon=True).start()
-    active_settings = None
+    defaults = session_settings(db)
+    active_settings = defaults
     pipe.send(("ready", os.getpid()))
     while True:
         job = pipe.recv()
         if job is None:
             return
         try:
-            settings = job.get("settings", {})
+            settings = {**defaults, **job.get("settings", {})}
             if settings != active_settings:
                 apply_settings(db, settings)
                 active_settings = settings
@@ -335,7 +342,7 @@ def execute(
                     if lo == hi:
                         bound[rid] = files_sql([], ref["schema"])
                     else:
-                        relation = files_sql([path], [])
+                        relation = files_sql([path], [], source=True)
                         bound[rid] = (
                             f"(SELECT * FROM {relation} WHERE "
                             f"file_row_group_number >= {lo} AND file_row_group_number < {hi})"
@@ -358,7 +365,7 @@ def execute(
                     source_ids.append(win["attempt"])
                 size += sum(r["bytes"] for r in chunks)
                 paths = [r["path"] for r in chunks]
-            bound[rid] = files_sql(paths, ref["schema"])
+            bound[rid] = files_sql(paths, ref["schema"], source="files" in ref)
             if split_probe and "stage" in ref:
                 name = f"__dd_probe_input_{rid}"
                 probe_inputs[name] = bound[rid]
