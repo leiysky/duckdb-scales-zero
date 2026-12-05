@@ -1,5 +1,5 @@
 [project]
-name = "distributed-duckdb-reference"
+name = "duckdb-scales-zero"
 version = "0.1.0"
 description = "An independent multi-process DuckDB reference implementation with file-based stage exchange"
 readme = "README.md"

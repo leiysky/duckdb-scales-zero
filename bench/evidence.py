@@ -30,12 +30,12 @@ def summarize(folder, out, source_rows):
         )
         ops = []
         for label, regex in [
-            ("排序", r"\bORDER BY\b"),
+            ("sort", r"\bORDER BY\b"),
             ("LIMIT", r"\bLIMIT\b"),
             ("OFFSET", r"\bOFFSET\b"),
-            ("分组或聚合", r'\bGROUP BY\b|\b(?:sum|count|avg|min|max|count_star)"?\('),
-            ("连接", r"\bJOIN\b"),
-            ("过滤", r"\bWHERE\b"),
+            ("group or aggregate", r'\bGROUP BY\b|\b(?:sum|count|avg|min|max|count_star)"?\('),
+            ("join", r"\bJOIN\b"),
+            ("filter", r"\bWHERE\b"),
         ]:
             if re.search(regex, s["sql"], re.I):
                 ops.append(label)
@@ -93,7 +93,7 @@ def summarize(folder, out, source_rows):
                 output_rows=rows_out,
                 objects=nobj,
                 manifests=s["tasks"],
-                operators="、".join(ops) or "投影或收集",
+                operators=", ".join(ops) or "project or gather",
             )
         )
     return summary, tasks, plan
@@ -126,13 +126,13 @@ def main():
     assert len(counts) == len(src)
     table = []
     heading = [
-        "|题目|worker|阶段数|参与的 PID 数|数据对象¹|任务清单|集中执行的阶段和算子|",
+        "|Query|Workers|Stages|Worker PIDs|Data objects¹|Task manifests|Single-task stages and operators|",
         "|---|---:|---:|---:|---:|---:|---|",
     ]
     wide = [
-        "# 每个拓扑实际执行的阶段",
+        "# Executed stages by worker count",
         "",
-        "各题的阶段图按依赖顺序排列。¹ 数据对象含最终结果；清单逐生产任务计一次。",
+        "Stages appear in dependency order. ¹ Data objects include final results. Each producer task commits one manifest.",
         "",
         *heading,
     ]
@@ -146,11 +146,11 @@ def main():
         pids = {t["pid"] for t in tasks}
         if workers > 1:
             assert len(pids) > 1 and any(s["tasks"] > 1 for s in stages), name
-        central = "；".join(
+        central = ", ".join(
             f"S{s['stage']} {s['operators']}" for s in stages if s["tasks"] == 1
         )
         if workers == 1:
-            central = "单 worker 配置，详见分阶段明细"
+            central = "Single worker (see stage details)"
         archive = f"{name}.json.gz"
         with gzip.open(detail / archive, "wt") as f:
             json.dump(
@@ -159,11 +159,11 @@ def main():
                 ensure_ascii=False,
             )
         lines = [
-            f"# {q} · {workers} worker",
+            f"# {q} with {workers} {'worker' if workers == 1 else 'workers'}",
             "",
-            f"[逐任务文件、行数、PID、桶号与可执行阶段 SQL（gzip JSON）]({archive})",
+            f"[Task files, row counts, process IDs, bucket IDs and stage SQL (gzipped JSON)]({archive})",
             "",
-            "|阶段|输入表或上游阶段|写出目的|任务|执行 PID|输入行¹|输出行|写出对象²|提交清单|本阶段算子|",
+            "|Stage|Input tables or stages|Output operation|Tasks|Worker PIDs|Input rows¹|Output rows|Objects written²|Committed manifests|Operators|",
             "|---|---|---|---:|---|---:|---:|---:|---:|---|",
         ]
         for s in stages:
@@ -172,7 +172,8 @@ def main():
             )
         lines += [
             "",
-            "¹ 输入行是实际分配给任务的文件的逻辑行数，含谓词过滤前的数据；磁盘实际读取量另计。² 最后一阶段写出结果，其余阶段写出交换数据。空桶见逐任务清单。",
+            "¹ Input rows count all rows in the files assigned to each task, before filtering. Disk I/O is measured separately.",
+            "² The final stage writes the result. Earlier stages write exchange data. The task manifests list empty buckets.",
         ]
         (detail / f"{name}.md").write_text("\n".join(lines) + "\n")
         nums = sum(s["objects"] for s in stages)
