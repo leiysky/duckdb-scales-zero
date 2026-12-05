@@ -108,6 +108,9 @@ def run_attempt(db, job):
         started=start,
         finished=time.monotonic(),
     )
+    if "node" in job:
+        data["node"] = job["node"]
+        data["worker_elapsed_seconds"] = data.pop("finished") - data.pop("started")
     if "probe_inputs" in job:
         data["samples"] = samples
     if store:
@@ -120,7 +123,8 @@ def run_attempt(db, job):
         publish_start = time.monotonic()
         winner, created = store.commit(key, data)
         published = time.monotonic()
-        commit(base / "commit.json", winner)
+        if "node" not in job:
+            commit(base / "commit.json", winner)
         # Client-side receipt is ephemeral. Recovery reads only the durable manifest.
         winner = dict(
             winner,
@@ -224,6 +228,9 @@ class Workers:
                 pending.remove(pipe)
         self.idle = set(self.slots)
 
+    def events(self, timeout):
+        return wait(list(self.slots), timeout=timeout)
+
     def drop(self, pipe):
         proc = self.slots.pop(pipe)
         if proc.is_alive():
@@ -267,6 +274,19 @@ def execute(
         raise ValueError("staged reads need a remote split probe")
     if exchange_codec not in (None, "SNAPPY", "UNCOMPRESSED"):
         raise ValueError("unsupported exchange codec")
+    network = getattr(pool, "network", False)
+    if network:
+        if not remote:
+            raise ValueError("network workers require shared object storage")
+        base = ObjectStore(remote["endpoint"], remote["bucket"]).url()
+        if any(
+            not path.startswith(base)
+            for ref in plan["refs"]
+            for path in ref.get("files", [])
+        ):
+            raise ValueError(
+                "network workers require all input files in the shared bucket"
+            )
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
     identity = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
@@ -356,6 +376,13 @@ def execute(
             roll_exchange=bool(remote) and sid != last_id,
         ), size
 
+    retryable = {
+        "IOException",
+        "TransientObjectError",
+        "RemoteDisconnected",
+        "TimeoutError",
+        "ConnectionResetError",
+    }
     waiting = set(jobs)
     dispatch = {}
     startup_failures = 0
@@ -385,7 +412,7 @@ def execute(
             except (BrokenPipeError, ConnectionResetError):
                 # EOF on this same pipe drives normal manifest-based recovery.
                 pass
-        for pipe in wait(list(pool.slots), timeout=0.1):
+        for pipe in pool.events(0.1):
             try:
                 msg = pipe.recv()
             except (EOFError, ConnectionError):
@@ -397,7 +424,7 @@ def execute(
                 ready.discard(pipe)
                 pool.drop(pipe)
                 startup_failures += 1
-                if startup_failures > 3:
+                if startup_failures > 3 and not network:
                     raise RuntimeError(
                         "worker pool repeatedly failed before accepting a task"
                     )
@@ -410,39 +437,63 @@ def execute(
                     task=key[1],
                     attempt=attempts[key],
                     pid=pool.slots[pipe].pid,
+                    **(
+                        {"node": pipe.name, "instance": pipe.instance}
+                        if network
+                        else {}
+                    ),
                     status=msg[0],
                     dispatch=start,
                     ack=time.monotonic(),
                 )
             )
-            if msg[0] == "ok":
-                complete(key, msg[1])
-                startup_failures = 0
-                ready.add(pipe)
-            elif msg[0] == "lost":
-                pool.drop(pipe)
-                pool.spawn()
-                path = root / f"s={key[0]}" / f"t={key[1]}" / "commit.json"
-                if remote:
-                    store = ObjectStore(remote["endpoint"], remote["bucket"])
-                    data = store.read_commit(
-                        remote["prefix"] + "/" + path.relative_to(root).as_posix()
+            if msg[0] in ("ok", "committed", "lost") or (network and msg[0] == "error"):
+                data = msg[1] if msg[0] == "ok" else None
+                if msg[0] == "lost":
+                    pool.drop(pipe)
+                    pool.spawn()
+                else:
+                    ready.add(pipe)
+                if msg[0] != "ok":
+                    path = root / f"s={key[0]}" / f"t={key[1]}" / "commit.json"
+                    if remote:
+                        store = ObjectStore(remote["endpoint"], remote["bucket"])
+                        data = store.read_commit(
+                            remote["prefix"] + "/" + path.relative_to(root).as_posix()
+                        )
+                    else:
+                        data = json.loads(path.read_text()) if path.exists() else None
+                if data is not None:
+                    if (data["identity"], data["stage"], data["task"]) != (
+                        identity,
+                        *key,
+                    ):
+                        raise ValueError("invalid committed task identity")
+                    if network:
+                        task_url = store.url(
+                            f"{remote['prefix']}/s={key[0]}/t={key[1]}/a={data['attempt']}/"
+                        )
+                        if any(
+                            not obj["path"].startswith(task_url)
+                            for bucket in data["buckets"]
+                            for obj in bucket
+                        ):
+                            raise ValueError(
+                                "committed file is outside its shared task attempt"
+                            )
+                    if msg[0] == "committed" and data["attempt"] == msg[1]:
+                        data["manifest_request_seconds"] = msg[2]
+                    complete(key, data)
+                    startup_failures = 0
+                elif msg[0] == "committed":
+                    raise RuntimeError("worker acknowledged a missing manifest")
+                elif msg[0] == "error" and msg[1] not in retryable:
+                    raise RuntimeError(
+                        f"stage {key[0]} task {key[1]} {msg[1]}: {msg[2]}"
                     )
                 else:
-                    data = json.loads(path.read_text()) if path.exists() else None
-                if data is not None:
-                    if data["identity"] != identity:
-                        raise ValueError("invalid recovered commit")
-                    complete(key, data)
-                else:
                     waiting.add(key)
-            elif msg[1] in (
-                "IOException",
-                "TransientObjectError",
-                "RemoteDisconnected",
-                "TimeoutError",
-                "ConnectionResetError",
-            ):
+            elif msg[1] in retryable:
                 ready.add(pipe)
                 waiting.add(key)
             else:

@@ -1,0 +1,42 @@
+# Run network workers
+
+A coordinator accepts one query at a time. Each worker daemon connects to it, takes one task at a time and starts a DuckDB child process for that task. Run multiple daemons with different names on a large machine for additional concurrent tasks. Each daemon needs a writable local scratch directory for spill and temporary files awaiting upload.
+
+All machines need the same project revision, DuckDB version, network access to the shared object service and its read/write permissions. Input tables, exchange files and the final result are objects in one bucket. The coordinator distributes SQL and object references over the control connection. A worker never needs access to a coordinator or peer filesystem. The coordinator records a local copy of the result manifest in its run directory.
+
+## Start the daemons
+
+Run `uv sync --locked` in each checkout. Provision a TLS certificate for the coordinator hostname and distribute its CA certificate to the workers. Generate a random shared secret once with `uv run python -c 'import secrets; print(secrets.token_hex(32))'` redirected to a file with owner-only permissions. Install the same secret file on the coordinator and workers using your deployment's secret manager. Supply paths to those files in the commands below.
+
+Run this on each worker host. Set a unique `NODE` name per daemon. The daemon reconnects between coordinator runs.
+
+```sh
+uv run distduck-worker "https://$COORDINATOR_HOST:9443" \
+  --name "$NODE" --threads 4 --memory-mb 2048 --scratch "$SCRATCH" \
+  --token-file "$TOKEN_FILE" --ca "$CA_CERT"
+```
+
+The control listener accepts an explicit private IPv4 address. Connections across hosts require TLS and workers verify the coordinator certificate. Both sides require the shared secret. For a local test, bind the coordinator to `127.0.0.1`, use an HTTP worker URL and omit the TLS files. All authenticated daemons and query authors are trusted. The object service has a separate access policy.
+
+## Run a query
+
+Make the eight original Parquet files from the benchmark kit available in a shared bucket under `frozen/sf1/`. Use an object endpoint reachable at the same URL from every machine. It must support conditional creation with `If-None-Match: *` and return HTTP 412 for an existing object. [Object service requirements](benchmarks.md#shared-object-storage)
+
+```sh
+uv run distduck frozen/sf1 runs/sf1/statements/parquet/Q01.sql runs/network-q01 \
+  --listen "$COORDINATOR_IP:9443" --tls-cert "$SERVER_CERT" --tls-key "$SERVER_KEY" \
+  --token-file "$TOKEN_FILE" --object-endpoint "$ENDPOINT" --bucket "$BUCKET" \
+  --workers 2 --threads 8 --memory-mb 4096 --print-rows
+```
+
+The first argument is the input key prefix. Use `''` for tables at the bucket root. Two registered daemons in this example each reserve four threads and 2048 MiB. The coordinator waits up to `--connect-timeout` seconds (default 30) for the requested number of eligible nodes at startup. After a loss, surviving nodes can finish the remaining tasks. Use a fresh local run directory for each invocation. The CLI leaves the shared run prefix available for inspecting the outputs. Its URL is recorded in `result.json`.
+
+Add `--mode race --delay 0.1` to the same command with a fresh run directory. The local leg runs on the coordinator. Only the distributed leg uses the remote daemons, and both legs share the declared thread and memory budgets. Each node must have capacity for the per-daemon share selected by the coordinator.
+
+## Recovery, cancellation and timing
+
+The worker sends heartbeats independently of its DuckDB child. After `--heartbeat-timeout` seconds of silence (default 10), the coordinator revokes the lease. The per-attempt deadline is controlled separately by `--task-timeout`. A disconnected daemon stops its child after losing contact. When a daemon exits abruptly, the child also watches for the death of its parent.
+
+Each task writes files under a fresh attempt prefix. The first conditional creation of the task manifest selects the output, including when an earlier attempt wins after losing its lease. On loss, the coordinator reads that manifest before retrying. Downstream tasks read files named by the winning manifests. An abrupt process loss can leave temporary scratch files and unreferenced attempt objects. The benchmark suite reclaims its run prefixes after measurement.
+
+A winning query publishes one result manifest. The coordinator requests cancellation and each daemon terminates and joins its outstanding child before acknowledging retirement. If a disconnected daemon cannot acknowledge, the race report records its instance under `unconfirmed_nodes`. Coordinator dispatch, result publication and retirement use the coordinator's monotonic clock. Worker-local elapsed durations can be compared as durations. The race report's `remote_retired_seconds` records confirmed remote retirement relative to query start, and `loser_stored_bytes_at_retirement` counts loser object bytes present at the end. That byte count includes uploads before winner publication. A transfer interrupted before object creation is visible only in service-side request counters.

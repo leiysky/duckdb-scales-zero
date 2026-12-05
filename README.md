@@ -2,7 +2,7 @@
 
 An independent reference implementation of the distributed execution model described by DuckLabs. A Python coordinator splits a DuckDB query into stages, runs them in separate DuckDB worker processes, and exchanges intermediate results through files. This project has no affiliation with or endorsement from the DuckDB Foundation or DuckDB Labs. [DuckLabs architecture article](https://ducklabs.com/news/2026/12/01/duckdb-scales)
 
-The current launcher runs all workers on **one Linux or macOS host**. Local files support development and correctness checks. A separate benchmark client supports a shared object service. The repository includes the coordinator, workers, benchmark tools and tests. Multi-host deployment and measurements of cloud scaling are future work.
+The default launcher starts workers on the coordinator machine. For network execution, start a worker daemon on each host and give all hosts access to the same object store. [Run network workers](docs/network-workers.md)
 
 ## Run your first query
 
@@ -50,7 +50,7 @@ A successful run publishes `result.json`, which lists the result files and logic
 
 ## Limitations
 
-- **Deployment.** All workers run on one host. Measurements so far cover single-host execution only.
+- **Deployment.** Network workers have been checked on loopback and across a macOS host and a Linux virtual machine. Cloud cluster scaling and performance on separate physical machines remain unmeasured.
 - **Inputs and SQL.** The coordinator accepts one read-only `SELECT` over a frozen Parquet snapshot. DuckLake and Iceberg table metadata and SQL writes are outside the supported scope.
 - **Window functions.** The planner gathers the input into one task before evaluating a window, so it sees rows from every worker. Adding workers does not parallelize the window calculation.
 - **Skew.** A hash exchange sends equal keys to the same bucket. If one key accounts for much of the work, a single long-running task can determine when the stage finishes.

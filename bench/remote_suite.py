@@ -15,10 +15,11 @@ from check import compare
 from codec import footer_summary
 from paired import decode
 
+from distduck.network import network_options, worker_factory
 from distduck.objects import ObjectStore
 from distduck.planner import Planner
 from distduck.race import race
-from distduck.runtime import Workers, engine, execute
+from distduck.runtime import engine, execute
 from distduck.storage import bind_snapshot, files_sql
 
 
@@ -75,8 +76,9 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
         schema = [r[:2] for r in db.execute("DESCRIBE " + sql).fetchall()]
         forced = arm in ("forced", "uncompressed", "profile", "profile-staged")
         codec = "UNCOMPRESSED" if arm == "uncompressed" else "SNAPPY"
+        factory = worker_factory(a)
         if forced:
-            pool = Workers(workers, a.threads, a.memory_mb, root)
+            pool = factory(workers, a.threads, a.memory_mb, root)
             pool.start_all()
         phases = ("first", "warm") if forced or arm == "single" else ("first",)
         for phase in phases:
@@ -133,6 +135,7 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                     timeout=a.timeout,
                     task_timeout=a.task_timeout,
                     remote=remote,
+                    pool_factory=factory,
                 )
                 rows = db.execute(
                     "FROM " + files_sql(result["files"], result["schema"])
@@ -234,6 +237,7 @@ def main():
     p.add_argument("--query", nargs="+")
     p.add_argument("--race-workers", type=int, default=4)
     p.add_argument("--race-query", nargs="*", default=["Q01", "Q09", "Q18", "Q21"])
+    network_options(p)
     a = p.parse_args()
     caps = [cap for cap in (a.read_cap_mib_s, a.write_cap_mib_s) if cap is not None]
     if caps and (min(caps) <= 0 or not a.bandwidth_scope):

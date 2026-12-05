@@ -2,13 +2,16 @@ import argparse
 import json
 import math
 import time
+import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .ast import validate_query
+from .network import network_options, worker_factory
+from .objects import ObjectStore
 from .planner import Planner
 from .race import race
-from .runtime import Workers, engine, execute
+from .runtime import engine, execute
 from .storage import bind_snapshot, commit, files_sql, snapshot
 
 
@@ -16,7 +19,9 @@ def main():
     p = argparse.ArgumentParser(
         description="Run a read-only query on a frozen Parquet snapshot."
     )
-    p.add_argument("snapshot", type=Path)
+    p.add_argument(
+        "snapshot", help="snapshot directory, or input key prefix with --listen"
+    )
     p.add_argument("sql", type=Path)
     p.add_argument(
         "run", type=Path, help="new directory for manifests, plans and results"
@@ -46,6 +51,9 @@ def main():
         help="hash exchange buckets; default equals number of workers",
     )
     p.add_argument("--print-rows", action="store_true")
+    network_options(p)
+    p.add_argument("--object-endpoint", help="shared path-style object service origin")
+    p.add_argument("--bucket", help="shared bucket for source tables and run outputs")
     a = p.parse_args()
     if (
         a.workers < 1
@@ -59,11 +67,25 @@ def main():
         p.error("invalid worker, bucket or resource budget")
     if a.mode == "race" and a.buckets is not None:
         p.error("bucket override applies to forced distributed execution")
+    remote = None
+    pool_factory = worker_factory(a)
+    if a.listen:
+        if not all((a.object_endpoint, a.bucket, a.token_file)):
+            p.error("--listen requires --object-endpoint, --bucket and --token-file")
+        store = ObjectStore(a.object_endpoint, a.bucket)
+        remote = dict(
+            endpoint=store.endpoint,
+            bucket=store.bucket,
+            prefix="runs/" + uuid.uuid4().hex,
+        )
+
+    elif any((a.object_endpoint, a.bucket, a.token_file, a.tls_cert, a.tls_key)):
+        p.error("network worker options require --listen")
     stmt = a.sql.read_text().strip().removesuffix(";")
     with TemporaryDirectory() as scratch:
         db = engine(a.threads, a.memory_mb, scratch)
         validate_query(db, stmt)
-        tables = snapshot(db, a.snapshot)
+        tables = store.snapshot(db, a.snapshot) if remote else snapshot(db, a.snapshot)
         bind_snapshot(db, tables)
         start = time.monotonic()
         if a.mode == "race":
@@ -77,14 +99,31 @@ def main():
                 a.delay,
                 timeout=a.race_timeout,
                 task_timeout=a.task_timeout,
+                remote=remote,
+                pool_factory=pool_factory,
             )
         else:
             plan = Planner(db, tables, a.workers, a.buckets).compile(stmt)
-            pool = Workers(a.workers, a.threads, a.memory_mb, scratch)
+            pool = pool_factory(a.workers, a.threads, a.memory_mb, scratch)
             try:
-                data = execute(plan, pool, a.run, timeout=a.task_timeout)
-                result, _ = commit(
-                    a.run / "result.json",
+                if remote:
+                    pool.start_all()
+                data = execute(
+                    plan,
+                    pool,
+                    a.run,
+                    timeout=a.task_timeout,
+                    remote=remote,
+                    exchange_codec="SNAPPY" if remote else None,
+                )
+                publish = store.commit if remote else commit
+                target = (
+                    remote["prefix"] + "/result.json"
+                    if remote
+                    else a.run / "result.json"
+                )
+                result, _ = publish(
+                    target,
                     dict(
                         status="complete",
                         arm="distributed",
@@ -95,6 +134,9 @@ def main():
             finally:
                 pool.close()
             report = dict(winner="distributed", stages=len(plan["stages"]))
+        if remote:
+            result["object_manifest"] = store.url(remote["prefix"] + "/result.json")
+            commit(a.run / "result.json", result)
         rows = db.execute(
             "SELECT * FROM " + files_sql(result["files"], result["schema"])
         ).fetchall()
