@@ -112,3 +112,55 @@ class BenchmarkCounters(unittest.TestCase):
             record = json.loads((root / "trials.jsonl").read_text())
             deferred = json.loads((root / "deferred-cleanup.jsonl").read_text())
             self.assertEqual(deferred["retained_phases"], [record["run_prefix"]])
+
+    def test_cgroup_without_peak_keeps_other_counters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, value in {
+                "memory.current": "42",
+                "memory.max": "100",
+                "memory.swap.max": "0",
+                "memory.events": "oom_kill 1",
+                "memory.stat": "anon 30\nfile 12",
+            }.items():
+                (root / name).write_text(value)
+            sample = remote_suite.memory_observation(root, root)
+            self.assertIsNone(sample["memory.peak"])
+            self.assertEqual(sample["memory.events"]["oom_kill"], 1)
+            self.assertEqual(sample["memory.current"], "42")
+            self.assertEqual(sample["memory.stat"], {"anon": 30, "file": 12})
+
+    def test_remaining_objects_recorded_before_cleanup_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "oracle").mkdir()
+            (root / "oracle/Q01.json.gz").write_bytes(gzip.compress(b"[[17]]"))
+            args = SimpleNamespace(
+                out=root,
+                kit=root,
+                threads=1,
+                memory_mb=128,
+                input_prefix="input",
+                latency_ms=0,
+                read_cap_mib_s=None,
+                write_cap_mib_s=None,
+                bandwidth_scope="unlimited",
+            )
+            store = ObjectStore("http://unused", "test")
+            with (
+                patch.object(remote_suite, "counters", return_value={"requests": 0}),
+                patch.object(
+                    remote_suite, "remove_run", return_value={"objects": 0, "bytes": 0}
+                ),
+                patch.object(ObjectStore, "objects", return_value=[("leftover", 7)]),
+                self.assertRaisesRegex(RuntimeError, "prefix still contains objects"),
+            ):
+                remote_suite.run_case(
+                    args, store, {}, 0, "Q01", "SELECT 17", 1, "single", {}
+                )
+            record = json.loads((root / "trials.jsonl").read_text())
+            self.assertTrue(record["verified"])
+            self.assertEqual(record["cleanup"]["remaining_objects"], 1)
+            self.assertIn("prefix still contains objects", record["cleanup"]["error"])
+            self.assertIn("after", record["cleanup"])
+            self.assertEqual(record["phase"], "first")

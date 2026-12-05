@@ -61,7 +61,7 @@ def run_attempt(db, job):
         return execute_attempt(db, job, store)
     # DuckDB applies the header to HTTP reads within this anonymous benchmark bucket.
     db.execute(
-        "CREATE TEMPORARY SECRET dd_attempt (TYPE HTTP, SCOPE ?, "
+        "CREATE OR REPLACE TEMPORARY SECRET dd_attempt (TYPE HTTP, SCOPE ?, "
         "EXTRA_HTTP_HEADERS map(['x-goose-attempt'], [?]))",
         [store.url(), tag],
     )

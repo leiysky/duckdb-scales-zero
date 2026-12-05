@@ -71,8 +71,12 @@ def memory_observation(folder, cgroup):
         "scratch_fs_capacity_bytes": usage.total,
     }
     if cgroup is not None:
-        for name in ("memory.current", "memory.max", "memory.peak", "memory.swap.max"):
+        for name in ("memory.current", "memory.max", "memory.swap.max"):
             result[name] = (cgroup / name).read_text().strip()
+        try:
+            result["memory.peak"] = (cgroup / "memory.peak").read_text().strip()
+        except FileNotFoundError:
+            result["memory.peak"] = None
         for name in ("memory.events", "memory.stat"):
             result[name] = {
                 k: int(v)
@@ -227,33 +231,41 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                     raise RuntimeError(f"{query}: invalid standalone race calibration")
                 delays[query] = metrics["commit"]
             cleanup = {"before": memory_observation(root, cgroup)}
-            reset_error = None
+            cleanup_error = None
             if metrics.get("retirement_confirmed", True) and not getattr(
                 pool, "unconfirmed", None
             ):
-                cleanup["removed"] = remove_run(store, remote["prefix"])
-                cleanup["remaining_objects"] = sum(
-                    1 for _ in store.objects(remote["prefix"] + "/")
-                )
-                if cleanup["remaining_objects"]:
-                    raise RuntimeError(
-                        "exchange prefix still contains objects after cleanup"
+                try:
+                    cleanup["removed"] = remove_run(store, remote["prefix"])
+                    cleanup["remaining_objects"] = sum(
+                        1 for _ in store.objects(remote["prefix"] + "/")
                     )
-                pending_cleanup.discard(remote["prefix"])
-                if forced:
-                    # Output objects are durable and producers have retired. Preserve the local manifests.
-                    for folder in dest.glob("s=*/t=*/a=*"):
-                        shutil.rmtree(folder)
-                    if not getattr(pool, "network", False):
-                        try:
-                            peers = pool.reset_engines()
+                    if cleanup["remaining_objects"]:
+                        raise RuntimeError(
+                            "exchange prefix still contains objects after cleanup"
+                        )
+                    pending_cleanup.discard(remote["prefix"])
+                    if forced:
+                        for folder in dest.glob("s=*/t=*/a=*"):
+                            shutil.rmtree(folder)
+                        if not getattr(pool, "network", False):
+                            try:
+                                peers = pool.reset_engines()
+                            except (
+                                OSError,
+                                EOFError,
+                                RuntimeError,
+                                TimeoutError,
+                            ) as error:
+                                cleanup["reset_error"] = (
+                                    f"{type(error).__name__}: {error}"
+                                )
+                                raise
                             cleanup["reset_worker_pids"] = sorted(peers)
                             metrics["worker_peak_rss_bytes"].update(peers)
-                        except (OSError, EOFError, RuntimeError, TimeoutError) as error:
-                            reset_error = error
-                            cleanup["reset_error"] = (
-                                type(error).__name__ + ": " + str(error)
-                            )
+                except Exception as error:
+                    cleanup_error = error
+                    cleanup["error"] = f"{type(error).__name__}: {error}"
             db.close()
             cleanup["after"] = memory_observation(root, cgroup)
             record = dict(
@@ -281,10 +293,8 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
             )
             with (a.out / "trials.jsonl").open("a") as f:
                 print(json.dumps(record), file=f)
-            if reset_error is not None:
-                raise RuntimeError(
-                    "worker engine reset failed after verified query"
-                ) from reset_error
+            if cleanup_error is not None:
+                raise cleanup_error
             print(query, workers, block, phase, arm, round(elapsed, 3), flush=True)
     finally:
         if pool:
