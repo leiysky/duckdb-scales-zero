@@ -14,6 +14,7 @@ from pathlib import Path
 
 import duckdb
 
+from .diagnostic import split_copy
 from .planner import INPUT
 from .storage import commit, files_sql, integer_wire_projection
 
@@ -45,10 +46,13 @@ def run_attempt(db, job):
     usage = resource.getrusage(resource.RUSAGE_SELF)
     if job.get("fault") == "before_data":
         os._exit(73)
-    sql = "SELECT * FROM " + integer_wire_projection("(" + sql + ")", stage["schema"])
-    rows = db.execute(
-        f"COPY ({sql}) TO ? (FORMAT parquet, RETURN_STATS{flags})", [str(dest)]
-    ).fetchall()
+    if "probe_inputs" in job:
+        rows, samples = split_copy(db, job, sql, dest, flags, out)
+    else:
+        sql = "SELECT * FROM " + integer_wire_projection("(" + sql + ")", stage["schema"])
+        rows = db.execute(
+            f"COPY ({sql}) TO ? (FORMAT parquet, RETURN_STATS{flags})", [str(dest)]
+        ).fetchall()
     buckets = [[] for _ in range(stage["buckets"])]
     for path, count, size, _, _, partition, _ in rows:
         bucket = (
@@ -75,6 +79,8 @@ def run_attempt(db, job):
         started=start,
         finished=time.monotonic(),
     )
+    if "probe_inputs" in job:
+        data["samples"] = samples
     winner, created = commit(base / "commit.json", data)
     if winner["identity"] != job["identity"]:
         raise ValueError("task manifest belongs to a different plan/input")
@@ -194,7 +200,7 @@ class Workers:
         shutil.rmtree(self.scratch)
 
 
-def execute(plan, pool, root, stop=None, fault=None, timeout=300):
+def execute(plan, pool, root, stop=None, fault=None, timeout=300, split_probe=False):
     """A task is runnable when every producer on each input edge has committed."""
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -219,6 +225,7 @@ def execute(plan, pool, root, stop=None, fault=None, timeout=300):
     def describe(key):
         sid, tid = key
         bound, source_ids, size = {}, [], 0
+        probe_inputs = {}
         for rid in inputs[sid]:
             ref = refs[rid]
             if "files" in ref:
@@ -235,8 +242,13 @@ def execute(plan, pool, root, stop=None, fault=None, timeout=300):
                 size += sum(r["bytes"] for r in chunks)
                 paths = [r["path"] for r in chunks]
             bound[rid] = files_sql(paths, ref["schema"])
+            if split_probe and "stage" in ref:
+                name = f"__dd_probe_input_{rid}"
+                probe_inputs[name] = bound[rid]
+                bound[rid] = name
         sql = INPUT.sub(lambda m: bound[int(m[1])], stages[sid]["sql"])
         return dict(
+            **({"probe_inputs": probe_inputs} if split_probe else {}),
             identity=identity,
             root=str(root),
             stage=stages[sid],

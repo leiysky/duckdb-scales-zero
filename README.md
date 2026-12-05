@@ -46,3 +46,13 @@ python -m unittest discover -s tests -v
 The timing harness runs four fixed-seed counterbalanced blocks, consuming every result and checking each against the independent oracle. First and second executions share a session within one arm. OS file cache eviction is not attempted. Process setup is recorded separately. A second pass with the same distributed stage graph and zero input rows measures scheduling and exchange overhead. This sample includes SQL compilation inside workers and empty object commits. Data-dependent overhead can be larger.
 
 M2 adds a shared S3-compatible service and latency injection. M3 measures multi-node scalability and worker loss once resources are available.
+
+## One-worker attribution
+
+Run the ordinary and instrumented arms on the frozen SF10 multi-file snapshot. The split probe materializes exchange readers and stage output in temporary tables to time the read, operator and Parquet COPY separately. DuckDB reports I/O time and the worker reports CPU separately from elapsed time. The resident control replays the measured one-worker task order with DuckDB temporary tables carrying intermediate results and the same on-disk final result. Temporary tables can spill under the 4 GiB worker budget.
+
+```sh
+PYTHONPATH=. python bench/attribution.py /data/sf10 /fixture/queries.json /fixture/oracle runs/barriers
+PYTHONPATH=. python bench/resident.py /data/sf10 /fixture runs/paired runs/resident
+PYTHONPATH=. python bench/attribution_report.py runs/barriers runs/resident runs/paired runs/evidence
+```
