@@ -12,12 +12,13 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from check import compare
+from paired import decode
+
 from distduck.objects import ObjectStore
 from distduck.planner import Planner
 from distduck.race import race
 from distduck.runtime import Workers, engine, execute
 from distduck.storage import bind_snapshot, files_sql
-from paired import decode
 
 
 def sha(blob):

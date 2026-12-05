@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import duckdb
+
 from distduck.planner import Planner
 from distduck.race import race
 from distduck.runtime import Workers, execute, run_attempt
