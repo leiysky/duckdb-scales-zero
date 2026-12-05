@@ -77,6 +77,8 @@ class Lease:
 
 
 class ControlHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *_):
         pass
 
@@ -103,6 +105,9 @@ class ControlHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(reply)))
+            if pool.closing:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(reply)
         except ConnectionError:
@@ -117,6 +122,7 @@ class ControlServer(ThreadingHTTPServer):
     def get_request(self):
         conn, peer = super().get_request()
         conn.settimeout(10)
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if self.tls:
             conn = self.tls.wrap_socket(
                 conn, server_side=True, do_handshake_on_connect=False
@@ -450,18 +456,17 @@ def serve_worker(a):
     epoch, attempt = None, None
     timeout, interval = 3, 0.1
     seen = time.monotonic()
+    if context:
+        conn = http.client.HTTPSConnection(url.hostname, url.port, context=context)
+    else:
+        conn = http.client.HTTPConnection(url.hostname, url.port)
     try:
         while True:
             status = attempt.status() if attempt else {"state": "idle"}
             body = encode(dict(hello, epoch=epoch, **status))
-            if context:
-                conn = http.client.HTTPSConnection(
-                    url.hostname, url.port, timeout=timeout, context=context
-                )
-            else:
-                conn = http.client.HTTPConnection(
-                    url.hostname, url.port, timeout=timeout
-                )
+            conn.timeout = timeout
+            if conn.sock:
+                conn.sock.settimeout(timeout)
             try:
                 conn.request(
                     "POST",
@@ -485,13 +490,12 @@ def serve_worker(a):
             except ssl.SSLCertVerificationError:
                 raise
             except (OSError, http.client.HTTPException):
+                conn.close()
                 if attempt and time.monotonic() - seen >= timeout:
                     attempt.close()
                     attempt = None
                 time.sleep(interval)
                 continue
-            finally:
-                conn.close()
             seen = time.monotonic()
             epoch, interval, timeout = (
                 reply["epoch"],
@@ -517,10 +521,12 @@ def serve_worker(a):
                 ):
                     raise ValueError("invalid network task or resource reservation")
                 reply["job"]["node"] = a.name
+                reply["job"]["lease"] = reply["lease"]
                 attempt = Attempt(reply, a.scratch)
             elif action in ("standby", "capacity", "idle"):
                 time.sleep(interval if action != "idle" else min(interval, 0.01))
     finally:
+        conn.close()
         if attempt:
             attempt.close()
 

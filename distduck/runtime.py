@@ -110,6 +110,7 @@ def run_attempt(db, job):
     )
     if "node" in job:
         data["node"] = job["node"]
+        data["lease"] = job["lease"]
         data["worker_elapsed_seconds"] = data.pop("finished") - data.pop("started")
     if "probe_inputs" in job:
         data["samples"] = samples
@@ -298,6 +299,7 @@ def execute(
     jobs = {(s["id"], task) for s in stages for task in range(s["tasks"])}
     committed, attempts, ready, busy, trace = {}, {}, set(), {}, []
     completed = set()
+    revoked_before_commit = set()
     # A reused pool has already emitted its ready messages in an earlier query.
     ready.update(getattr(pool, "idle", set()))
 
@@ -463,6 +465,8 @@ def execute(
                         )
                     else:
                         data = json.loads(path.read_text()) if path.exists() else None
+                if network and msg[0] == "lost" and data is None and pipe.lease:
+                    revoked_before_commit.add(pipe.lease)
                 if data is not None:
                     if (data["identity"], data["stage"], data["task"]) != (
                         identity,
@@ -520,5 +524,9 @@ def execute(
         files=files,
         schema=final["schema"],
     )
+    if network:
+        report["late_commits_after_loss"] = sum(
+            data.get("lease") in revoked_before_commit for data in committed.values()
+        )
     (root / "trace.json").write_text(json.dumps(report))
     return report

@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import duckdb
 
-from distduck.network import NetworkWorkers
+from distduck.network import ControlServer, NetworkWorkers
 from distduck.race import local_leg, race
 from distduck.runtime import execute
 
@@ -96,6 +96,15 @@ class NetworkExecution(unittest.TestCase):
         }
         token = self.root / "token"
         token.write_text(secrets.token_hex(32))
+        self.connections = []
+        accept = ControlServer.get_request
+
+        def track_accept(server):
+            conn, peer = accept(server)
+            self.connections.append(peer)
+            return conn, peer
+
+        self.enterContext(patch.object(ControlServer, "get_request", track_accept))
         self.pool = NetworkWorkers(
             2,
             2,
@@ -168,6 +177,7 @@ class NetworkExecution(unittest.TestCase):
         result = self.run_query()
         self.answer(result)
         self.assertEqual([r["status"] for r in result["trace"]], ["committed"])
+        self.assertEqual(len(self.connections), 2)
 
     def fail_node(self, pause):
         first_put, retry_put = threading.Event(), threading.Event()
@@ -210,6 +220,7 @@ class NetworkExecution(unittest.TestCase):
         self.assertEqual(len({r["node"] for r in result["trace"]}), 2)
         self.assertEqual(result["tasks"][0]["node"] == old_slot.name, pause)
         self.assertEqual(self.store.conflicts, int(pause))
+        self.assertEqual(result["late_commits_after_loss"], int(pause))
 
     def test_reassign_after_node_death(self):
         self.fail_node(False)
