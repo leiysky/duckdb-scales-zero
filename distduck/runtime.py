@@ -5,14 +5,14 @@ import multiprocessing as mp
 from multiprocessing.connection import wait
 import os
 from pathlib import Path
-import shutil
 import threading
+import resource
 import time
 import uuid
 import duckdb
 
 from .planner import INPUT
-from .storage import commit, files_sql
+from .storage import commit, files_sql, integer_wire_projection
 
 
 def engine(threads, memory_mb, scratch):
@@ -34,8 +34,10 @@ def run_attempt(db, job):
     else:
         dest, flags = out/'b.parquet', ''
     start = time.monotonic()
+    usage = resource.getrusage(resource.RUSAGE_SELF)
     if job.get('fault') == 'before_data':
         os._exit(73)
+    sql = 'SELECT * FROM ' + integer_wire_projection('('+sql+')',stage['schema'])
     rows = db.execute(f'COPY ({sql}) TO ? (FORMAT parquet, RETURN_STATS{flags})', [str(dest)]).fetchall()
     buckets = [[] for _ in range(stage['buckets'])]
     for path, count, size, _, _, partition, _ in rows:
@@ -43,7 +45,10 @@ def run_attempt(db, job):
         buckets[bucket].append(dict(path=path, rows=count, bytes=size))
     if job.get('fault') == 'before_commit':
         os._exit(74)
-    data = dict(identity=job['identity'], stage=stage['id'], task=task, attempt=attempt, schema=stage['schema'],
+    after = resource.getrusage(resource.RUSAGE_SELF)
+    data = dict(cpu=after.ru_utime+after.ru_stime-usage.ru_utime-usage.ru_stime,
+                block_reads=after.ru_inblock-usage.ru_inblock, block_writes=after.ru_oublock-usage.ru_oublock,
+                identity=job['identity'], stage=stage['id'], task=task, attempt=attempt, schema=stage['schema'],
                 buckets=buckets, inputs=job['inputs'], pid=os.getpid(), started=start, finished=time.monotonic())
     winner, created = commit(base/'commit.json', data)
     if winner['identity'] != job['identity']:
@@ -89,6 +94,19 @@ class Workers:
         proc.start()
         child.close()
         self.slots[parent] = proc
+
+    def start_all(self):
+        pending = set(self.slots)
+        end = time.monotonic()+30
+        while pending:
+            active = wait(pending,timeout=max(0,end-time.monotonic()))
+            if not active:
+                raise TimeoutError("worker startup did not finish")
+            for pipe in active:
+                if pipe.recv()[0] != 'ready':
+                    raise RuntimeError("invalid startup response")
+                pending.remove(pipe)
+        self.idle = set(self.slots)
 
     def drop(self, pipe):
         proc = self.slots.pop(pipe)

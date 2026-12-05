@@ -60,6 +60,9 @@ def main():
                     folder=a.out/f'{name}-w{w}-b{block}'
                     report=execute(plan,pool,folder,fault=(0,0,a.fault) if a.fault else None)
                     actual=db.execute('FROM '+files_sql(report['files'],report['schema'])).fetchall()
+                    physical_types=[(d[0],str(d[1])) for d in db.description]
+                    if physical_types != expected_types:
+                        raise ValueError(f'{name} wire schema {physical_types} vs {expected_types}')
                     elapsed=time.monotonic()-start
                     if expected_types!=report['schema'] and expected_types!=list(map(tuple,report['schema'])):
                         raise ValueError(f'{name} schema {expected_types} vs {report["schema"]}')

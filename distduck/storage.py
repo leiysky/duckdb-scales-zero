@@ -30,10 +30,20 @@ def commit(path, record):
         tmp.unlink(missing_ok=True)
 
 
+def integer_wire_projection(relation, schema, reading=False):
+    # Parquet has no primitive for DuckDB's full signed/unsigned 128-bit range.
+    # DECIMAL(38,0) cannot represent their extremes either.
+    casts = [f"CAST({ident(name)} AS {typ if reading else 'VARCHAR'}) AS {ident(name)}"
+             for name, typ in schema if typ in ('HUGEINT', 'UHUGEINT')]
+    if not casts:
+        return relation
+    return '(SELECT * REPLACE (' + ', '.join(casts) + ') FROM ' + relation + ')'
+
+
 def files_sql(files, schema):
     if files:
         paths = ','.join(literal(f) for f in files)
-        return f'read_parquet([{paths}], hive_partitioning=false)'
+        return integer_wire_projection(f'read_parquet([{paths}], hive_partitioning=false)',schema,reading=True)
     columns = ', '.join(f'CAST(NULL AS {typ}) AS {ident(name)}' for name, typ in schema)
     return f'(SELECT {columns} WHERE false)'
 

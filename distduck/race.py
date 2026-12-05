@@ -9,7 +9,7 @@ import threading
 import time
 from .planner import Planner
 from .runtime import Workers, engine, execute
-from .storage import bind_snapshot, commit
+from .storage import bind_snapshot, commit, integer_wire_projection
 
 
 def process_usage():
@@ -32,7 +32,8 @@ def local_leg(pipe, stop, statement, tables, folder, threads, memory):
         if stop.is_set():
             raise InterruptedError()
         dest = path/'result.parquet'
-        db.execute('COPY ('+statement.rstrip().rstrip(';')+') TO ? (FORMAT parquet)', [str(dest)])
+        wire = integer_wire_projection('('+statement.rstrip().rstrip(';')+')', schema)
+        db.execute('COPY (SELECT * FROM '+wire+') TO ? (FORMAT parquet)', [str(dest)])
         pipe.send(('local', dict(files=[str(dest)],schema=schema),None))
     except Exception as e:
         pipe.send(('local',None,str(e)))

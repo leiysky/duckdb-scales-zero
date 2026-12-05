@@ -11,6 +11,10 @@ from .storage import files_sql
 class Flow:
     sql: str
     lanes: int
+    keys: tuple = ()
+
+    def projected_keys(self, mapping):
+        return tuple(mapping[k] for k in self.keys) if all(k in mapping for k in self.keys) else ()
 
 
 INPUT = re.compile(r'\b__dd_input_(\d+)__\b')
@@ -40,10 +44,10 @@ class Planner:
         bound = INPUT.sub(lambda m: files_sql([], self.refs[int(m[1])]['schema']), sql)
         return [row[:2] for row in self.db.execute('DESCRIBE ' + bound).fetchall()]
 
-    def reference(self, record, lanes):
+    def reference(self, record, lanes, keys=()):
         idx = len(self.refs)
         self.refs.append(record)
-        return Flow('SELECT * FROM ' + token(idx), lanes)
+        return Flow('SELECT * FROM ' + token(idx), lanes, tuple(keys))
 
     def seal(self, flow, operation, keys=(), mode='hash'):
         schema = self.schema(flow.sql)
@@ -51,7 +55,7 @@ class Planner:
         idx = len(self.stages)
         self.stages.append(dict(id=idx, operation=operation, sql=flow.sql, tasks=flow.lanes,
                                 mode=mode, buckets=lanes, keys=list(keys), schema=schema))
-        return self.reference(dict(stage=idx, schema=schema), lanes)
+        return self.reference(dict(stage=idx, schema=schema), lanes, flow.keys if mode == "keep" else keys)
 
     def compile(self, statement):
         self.exported = self.syntax.bound_sql(statement)
@@ -73,7 +77,8 @@ class Planner:
         keep = [(n, flat((alias, n))) for n in columns if n in self.needed[alias]]
         selection = ', '.join(f'{ident(n)} AS {ident(k)}' for n,k in keep) or '1 AS __row_present'
         names = ', '.join(map(ident, columns))
-        return Flow(f'SELECT {selection} FROM ({flow.sql}) AS src({names})', flow.lanes)
+        mapping = {ident(old):ident(new) for old,new in keep}
+        return Flow(f'SELECT {selection} FROM ({flow.sql}) AS src({names})', flow.lanes, flow.projected_keys(mapping))
 
     def relation(self, ref):
         kind = ref['type']
@@ -124,13 +129,19 @@ class Planner:
             if l in schemas[0] and r in schemas[1] and schemas[0][l] == schemas[1][r]:
                 keys[0].append(ident(l))
                 keys[1].append(ident(r))
-        left = self.seal(left, f'{kind} left exchange', keys[0])
-        right = self.seal(right, f'{kind} right exchange', keys[1])
+        def exchange(flow, side, columns):
+            if columns and tuple(columns) == flow.keys and flow.lanes == self.buckets:
+                return flow
+            return self.seal(flow, f'{kind} {side} exchange', columns)
+        left = exchange(left, 'left', keys[0])
+        right = exchange(right, 'right', keys[1])
         cols = {'SEMI':'l.*','ANTI':'l.*','RIGHT_SEMI':'r.*','RIGHT_ANTI':'r.*',
                 'MARK':'l.*, __mark_join_marker'}.get(kind,'l.*, r.*')
         on = ' ON ' + self.syntax.expression(condition) if condition else ''
         join = f'JOIN BY (TYPE {kind})' if condition else 'CROSS JOIN'
-        return Flow(f'SELECT {cols} FROM ({left.sql}) l {join} ({right.sql}) r{on}', left.lanes)
+        output_keys = right.keys if kind.startswith('RIGHT') else left.keys
+        return Flow(f'SELECT {cols} FROM ({left.sql}) l {join} ({right.sql}) r{on}', left.lanes,
+                    () if kind == 'FULL' else output_keys)
 
     def select(self, n):
         if n['type'] != 'SELECT_NODE' or n.get('having') or n.get('qualify') or n.get('sample'):
@@ -143,7 +154,7 @@ class Planner:
         src = self.relation(n['from_table'])
         if n['where_clause']:
             where = self.syntax.expression(n['where_clause'])
-            src = Flow(f'SELECT * FROM ({src.sql}) w WHERE {where}', src.lanes)
+            src = Flow(f'SELECT * FROM ({src.sql}) w WHERE {where}', src.lanes, src.keys)
         exprs = list(n['select_list'])
         labels = [e.get('alias') or (e['column_names'][-1] if e.get('class') == 'COLUMN_REF' else None)
                   for e in exprs]
@@ -181,7 +192,13 @@ class Planner:
             src, replacements, group_by = self.aggregate(src, groups, aggs)
         select = ', '.join(f'{self.syntax.expression(e, replacements)} AS {ident(name)}'
                            for e,name in zip(exprs, labels))
-        flow = Flow(f'SELECT {select} FROM ({src.sql}) p{group_by}', src.lanes)
+        mapping = {}
+        for e,label in zip(exprs, labels):
+            resolved = replacements.get(fingerprint(e), e)
+            if resolved.get('class') == 'COLUMN_REF':
+                col = resolved['column_names']
+                mapping[ident(flat(col) if len(col)==2 else col[0])] = ident(label)
+        flow = Flow(f'SELECT {select} FROM ({src.sql}) p{group_by}', src.lanes, src.projected_keys(mapping))
         if suffix:
             if flow.lanes > 1:
                 flow = self.seal(flow, 'global ordering and limit')
@@ -215,6 +232,6 @@ class Planner:
                     final = f'{name}({state})'
             replacements[key] = self.syntax.expr(final)
         partial = Flow(f'SELECT {", ".join(parts)} FROM ({src.sql}) a{group_by}', src.lanes)
-        merged = self.seal(partial, 'partial aggregate exchange', keys)
+        merged = self.seal(partial, 'partial aggregate exchange', [ident(k) for k in keys])
         group_by = ' GROUP BY ' + ', '.join(keys) if keys else ''
         return merged,replacements,group_by
