@@ -54,9 +54,10 @@ The benchmark client expects an **anonymous path-style HTTP(S) test service**. I
 
 ### Run Q1 against S1 on one machine
 
-Install the standalone test service following the [S1 README](https://github.com/leiysky/s1). From the root of this repository, create an empty backing directory and run the service in one terminal:
+From the root of this repository, use Cargo to install S1 v0.1.0. Put Cargo’s binary directory on your PATH, then start the service in one terminal. [S1 service reference](https://github.com/leiysky/s1/tree/v0.1.0)
 
 ```sh
+cargo install --locked --git https://github.com/leiysky/s1 --tag v0.1.0 s1
 mkdir -p runs/s1-store
 s1 --root runs/s1-store --bucket bench --address 127.0.0.1:19000
 ```
