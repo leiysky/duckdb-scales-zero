@@ -25,6 +25,7 @@ class TransientObjectError(ObjectError):
 class ObjectStore:
     endpoint: str
     bucket: str
+    attempt_tag: str | None = None
 
     def url(self, key=""):
         return (
@@ -47,7 +48,10 @@ class ObjectStore:
         conn = cls(url.hostname, url.port, timeout=60)
         try:
             path = url.path + ("?" + urlencode(params) if params else "")
-            conn.request(method, path, body=body, headers=headers or {})
+            headers = dict(headers or {})
+            if self.attempt_tag:
+                headers["x-goose-attempt"] = self.attempt_tag
+            conn.request(method, path, body=body, headers=headers)
             response = conn.getresponse()
             data = response.read()
             if not 200 <= response.status < 300:

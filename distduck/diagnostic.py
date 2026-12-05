@@ -6,7 +6,7 @@ import shutil
 import time
 from contextlib import nullcontext
 from tempfile import TemporaryDirectory
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from .storage import files_sql, integer_wire_projection
 
@@ -50,8 +50,11 @@ def split_copy(db, job, sql, dest, flags, out):
                     for i, obj in enumerate(objects):
                         path = f"{temp}/{i}.parquet"
                         start = time.monotonic()
+                        request = Request(obj["path"])
+                        if job.get("attempt_tag"):
+                            request.add_header("x-goose-attempt", job["attempt_tag"])
                         with (
-                            urlopen(obj["path"], timeout=180) as response,
+                            urlopen(request, timeout=180) as response,
                             open(path, "wb") as f,
                         ):
                             shutil.copyfileobj(response, f, 1024 * 1024)
