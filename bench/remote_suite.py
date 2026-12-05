@@ -161,6 +161,9 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                 source_prefix=a.input_prefix,
                 run_prefix=remote["prefix"],
                 delay_ms=a.latency_ms,
+                read_cap_mib_s=a.read_cap_mib_s,
+                write_cap_mib_s=a.write_cap_mib_s,
+                bandwidth_scope=a.bandwidth_scope,
                 verified=True,
                 before=before,
                 after=after,
@@ -189,6 +192,20 @@ def main():
         type=float,
         help="service startup setting, recorded as supplied",
     )
+    p.add_argument(
+        "--read-cap-mib-s",
+        type=float,
+        help="configured service read cap; omit for unlimited",
+    )
+    p.add_argument(
+        "--write-cap-mib-s",
+        type=float,
+        help="configured service write cap; omit for unlimited",
+    )
+    p.add_argument(
+        "--bandwidth-scope",
+        help="where the service applies the cap, for example service-wide or per connection",
+    )
     p.add_argument("--workers", nargs="+", type=int, default=[1, 2, 4])
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--memory-mb", type=int, default=4096)
@@ -198,6 +215,11 @@ def main():
     p.add_argument("--race-workers", type=int, default=4)
     p.add_argument("--race-query", nargs="*", default=["Q01", "Q09", "Q18", "Q21"])
     a = p.parse_args()
+    caps = [cap for cap in (a.read_cap_mib_s, a.write_cap_mib_s) if cap is not None]
+    if caps and (min(caps) <= 0 or not a.bandwidth_scope):
+        p.error(
+            "record the positive configured caps and their scope for a bandwidth-limited run"
+        )
     a.out.mkdir(parents=True, exist_ok=False)
     store = ObjectStore(a.endpoint, a.bucket)
     db = engine(1, 512, a.out / "setup")
