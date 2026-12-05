@@ -135,9 +135,7 @@ class Planner:
             table = self.tables[tables.pop()]
             if sorted(paths) != sorted(table["files"]):
                 raise ValueError("scan does not match the input snapshot")
-            flow = self.reference(
-                dict(files=paths, schema=table["schema"]), self.workers
-            )
+            flow = self.reference({**table, "files": paths}, self.workers)
         elif kind == "SUBQUERY":
             flow = self.select(ref["subquery"]["node"])
         elif kind == "BASE_TABLE":
