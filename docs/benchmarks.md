@@ -50,7 +50,37 @@ The codec experiment changes only intermediate Parquet compression. It records a
 
 ## Shared object storage
 
-The benchmark client expects an **anonymous path-style HTTP(S) test service**. It needs HEAD and ranged GET, single PUT of immutable files, `If-None-Match: *` with HTTP 412 for a losing commit, ListObjectsV2 with prefix and continuation-token support, and DELETE for cleanup. The suite also reads `GET /__stats?prefix=…` counters. This last endpoint belongs to the benchmark service. Supply a service with that contract before running the remote suite. The client supports DuckDB HTTP reads and single uploads of at most 5 GiB.
+The benchmark client expects an **anonymous path-style HTTP(S) test service**. It needs HEAD and ranged GET, single PUT of immutable files, `If-None-Match: *` with HTTP 412 for a losing commit, ListObjectsV2 with prefix and continuation-token support, and DELETE for cleanup. The suite also reads `GET /__stats?prefix=…` counters. S1 supplies this endpoint. With a key prefix such as `inputs/`, its JSON response includes `by_prefix.requests` and `by_prefix.body_bytes`, plus the same counters by operation in `by_request_type`. The suite keeps a snapshot before and after each execution so the source reads and exchange traffic can be measured independently. The client supports DuckDB HTTP reads and single uploads of at most 5 GiB.
+
+### Run Q1 against S1 on one machine
+
+From the root of this repository, use Cargo to install S1 v0.1.0. Put Cargo’s binary directory on your PATH, then start the service in one terminal. [S1 service reference](https://github.com/leiysky/s1/tree/v0.1.0)
+
+```sh
+cargo install --locked --git https://github.com/leiysky/s1 --tag v0.1.0 s1
+mkdir -p runs/s1-store
+s1 --root runs/s1-store --bucket bench --address 127.0.0.1:19000
+```
+
+In a second terminal at the same repository root, generate the small workload, upload the eight source files, and run one benchmark block. The two distributed variants start two local worker processes and share the same HTTP service:
+
+```sh
+endpoint=http://127.0.0.1:19000
+(
+  set -e
+  uv sync --locked
+  uv run python bench/make_inputs.py runs/s1-kit --sf 0.1
+  for file in runs/s1-kit/original/*.parquet; do
+    curl --fail --silent --show-error --upload-file "$file" "$endpoint/bench/inputs/$(basename "$file")"
+  done
+  uv run python bench/remote_suite.py "$endpoint" bench inputs runs/s1-kit runs/s1-q1 \
+    --latency-ms 0 --workers 2 --threads 4 --memory-mb 1024 --blocks 1 --query Q01 --race-query
+)
+```
+
+Passing `--race-query` with no query names skips the race runs. This leaves six verified four-row results in `runs/s1-q1/trials.jsonl`, one first and one warm execution each for the single-process reference, distributed Snappy exchange, and distributed uncompressed exchange. In the distributed records, `cleanup.remaining_objects` should be zero. Each distributed `trace.json` identifies the processes that performed the tasks. Inspect live source counters with `curl "$endpoint/__stats?prefix=inputs/"`. Stop S1 with Ctrl-C when finished. To repeat the benchmark on the same inputs, reuse the kit and choose a new output directory.
+
+### Run a larger workload
 
 Generate a kit as above and make its eight `original/*.parquet` files available under one input prefix. For example, if the bucket is `bench` and the input prefix is `frozen/sf100`, a table is reachable as `$ENDPOINT/bench/frozen/sf100/lineitem.parquet`. Oversized source files can be provisioned in the service's backing directory. A separate writable `runs/` prefix holds query output. The generator's SQL uses the table names bound to the snapshot by the client.
 
