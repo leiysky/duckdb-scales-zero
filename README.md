@@ -50,6 +50,13 @@ A successful run publishes `result.json`, which lists the result files and logic
 | Our choice | Equijoins can reuse compatible hash partitions. Some scalar or MARK joins broadcast one input. Global ordering and limits collect their inputs. Local and remote exchange use Parquet with explicit schema restoration for 128-bit integers. |
 | Our choice | Local manifests use atomic hard-link creation. Shared-store manifests use conditional PUT. Task attempts have distinct output keys; a lost acknowledgement can be recovered from the committed manifest. |
 
+## Limitations
+
+- **Deployment.** All workers run on one host. Measurements so far cover single-host execution only.
+- **Inputs and SQL.** The coordinator accepts one read-only `SELECT` over a frozen Parquet snapshot. DuckLake and Iceberg table metadata and SQL writes are outside the supported scope.
+- **Window functions.** The planner gathers the input into one task before evaluating a window, so it sees rows from every worker. Adding workers does not parallelize the window calculation.
+- **Skew.** A hash exchange sends equal keys to the same bucket. If one key accounts for much of the work, a single long-running task can determine when the stage finishes.
+
 ## Benchmarks and license
 
 The benchmark guide covers public input generation, independent answer checks, overhead and compression experiments, and the shared service API. The workload is derived from TPC-H. Its measurements are not official TPC-H results and cannot be compared with published TPC-H results. [Benchmark guide](docs/benchmarks.md) · [TPC-H](https://www.tpc.org/tpch/)
