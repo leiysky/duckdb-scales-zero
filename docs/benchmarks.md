@@ -65,17 +65,20 @@ s1 --root runs/s1-store --bucket bench --address 127.0.0.1:19000
 In a second terminal at the same repository root, generate the small workload, upload the eight source files, and run one benchmark block. The two distributed variants start two local worker processes and share the same HTTP service:
 
 ```sh
-uv sync --locked
-uv run python bench/make_inputs.py runs/s1-kit --sf 0.1
 endpoint=http://127.0.0.1:19000
-for file in runs/s1-kit/original/*.parquet; do
-  curl --fail --silent --show-error --upload-file "$file" "$endpoint/bench/inputs/$(basename "$file")" || exit 1
-done
-uv run python bench/remote_suite.py "$endpoint" bench inputs runs/s1-kit runs/s1-q1 \
-  --latency-ms 0 --workers 2 --threads 4 --memory-mb 1024 --blocks 1 --query Q01 --race-query
+(
+  set -e
+  uv sync --locked
+  uv run python bench/make_inputs.py runs/s1-kit --sf 0.1
+  for file in runs/s1-kit/original/*.parquet; do
+    curl --fail --silent --show-error --upload-file "$file" "$endpoint/bench/inputs/$(basename "$file")"
+  done
+  uv run python bench/remote_suite.py "$endpoint" bench inputs runs/s1-kit runs/s1-q1 \
+    --latency-ms 0 --workers 2 --threads 4 --memory-mb 1024 --blocks 1 --query Q01 --race-query
+)
 ```
 
-Expect six verified four-row results in `runs/s1-q1/trials.jsonl`: first and warm executions of the single-process reference, distributed Snappy exchange, and distributed uncompressed exchange. In the distributed records, `cleanup.remaining_objects` should be zero. Each distributed `trace.json` identifies the processes that performed the tasks. Inspect live source counters with `curl "$endpoint/__stats?prefix=inputs/"`. Stop S1 with Ctrl-C when finished. To repeat the benchmark on the same inputs, reuse the kit and choose a new output directory.
+Passing `--race-query` with no query names skips the race runs. This leaves six verified four-row results in `runs/s1-q1/trials.jsonl`, one first and one warm execution each for the single-process reference, distributed Snappy exchange, and distributed uncompressed exchange. In the distributed records, `cleanup.remaining_objects` should be zero. Each distributed `trace.json` identifies the processes that performed the tasks. Inspect live source counters with `curl "$endpoint/__stats?prefix=inputs/"`. Stop S1 with Ctrl-C when finished. To repeat the benchmark on the same inputs, reuse the kit and choose a new output directory.
 
 ### Run a larger workload
 
