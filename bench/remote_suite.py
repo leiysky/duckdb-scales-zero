@@ -15,11 +15,12 @@ from check import compare
 from codec import footer_summary
 from paired import decode
 
+from distduck.network import network_options, worker_factory
 from distduck.objects import ObjectStore
 from distduck.planner import Planner
 from distduck.race import race
-from distduck.runtime import Workers, engine, execute
-from distduck.storage import bind_snapshot, files_sql
+from distduck.runtime import engine, execute
+from distduck.storage import bind_snapshot, files_sql, session_settings
 
 
 def sha(blob):
@@ -66,6 +67,7 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
     root.mkdir()
     db = engine(a.threads, a.memory_mb, root / "spill")
     pool = None
+    pending_cleanup = set()
     try:
         bind_snapshot(db, tables)
         expected = json.loads(
@@ -75,8 +77,9 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
         schema = [r[:2] for r in db.execute("DESCRIBE " + sql).fetchall()]
         forced = arm in ("forced", "uncompressed", "profile", "profile-staged")
         codec = "UNCOMPRESSED" if arm == "uncompressed" else "SNAPPY"
+        factory = worker_factory(a)
         if forced:
-            pool = Workers(workers, a.threads, a.memory_mb, root)
+            pool = factory(workers, a.threads, a.memory_mb, root)
             pool.start_all()
         phases = ("first", "warm") if forced or arm == "single" else ("first",)
         for phase in phases:
@@ -86,6 +89,8 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                 bucket=store.bucket,
                 prefix=prefix + "/" + phase,
             )
+            if getattr(a, "listen", None):
+                pending_cleanup.add(remote["prefix"])
             before = counters(store, tables, a.input_prefix, remote["prefix"])
             started = time.monotonic()
             metrics = {}
@@ -133,6 +138,8 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
                     timeout=a.timeout,
                     task_timeout=a.task_timeout,
                     remote=remote,
+                    pool_factory=factory,
+                    settings=session_settings(db),
                 )
                 rows = db.execute(
                     "FROM " + files_sql(result["files"], result["schema"])
@@ -188,13 +195,29 @@ def run_case(a, store, tables, block, query, sql, workers, arm, delays):
             )
             with (a.out / "trials.jsonl").open("a") as f:
                 print(json.dumps(record), file=f)
-            remove_run(store, remote["prefix"])
+            if metrics.get("retirement_confirmed", True) and not getattr(
+                pool, "unconfirmed", None
+            ):
+                pending_cleanup.discard(remote["prefix"])
+                remove_run(store, remote["prefix"])
             print(query, workers, block, phase, arm, round(elapsed, 3), flush=True)
     finally:
         if pool:
             pool.close()
         db.close()
-        remove_run(store, prefix)
+        if pending_cleanup:
+            with (a.out / "deferred-cleanup.jsonl").open("a") as output:
+                print(
+                    json.dumps(
+                        {
+                            "run_prefix": prefix,
+                            "retained_phases": sorted(pending_cleanup),
+                        }
+                    ),
+                    file=output,
+                )
+        else:
+            remove_run(store, prefix)
 
 
 def main():
@@ -234,6 +257,7 @@ def main():
     p.add_argument("--query", nargs="+")
     p.add_argument("--race-workers", type=int, default=4)
     p.add_argument("--race-query", nargs="*", default=["Q01", "Q09", "Q18", "Q21"])
+    network_options(p)
     a = p.parse_args()
     caps = [cap for cap in (a.read_cap_mib_s, a.write_cap_mib_s) if cap is not None]
     if caps and (min(caps) <= 0 or not a.bandwidth_scope):
@@ -313,12 +337,13 @@ def main():
         q
         for q in racing
         if not any(
-            r["query"] == q and r.get("work_overlap_seconds", 0) > 0 for r in records
+            r["query"] == q and (r.get("work_overlap_seconds") or 0) > 0
+            for r in records
         )
     ]
     if missing:
         raise RuntimeError(
-            f"Neither leg overlapped actual work for these queries: {missing}"
+            f"No overlap was confirmed for these queries: {missing}; inspect overlap_observation in trials.jsonl"
         )
 
 

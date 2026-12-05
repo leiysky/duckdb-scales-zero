@@ -14,7 +14,7 @@ from .ast import validate_query
 from .objects import ObjectStore
 from .planner import Planner
 from .runtime import StopFlag, Workers, engine, execute, mark_work
-from .storage import bind_snapshot, commit, integer_wire_projection
+from .storage import apply_settings, bind_snapshot, commit, integer_wire_projection
 
 
 def process_usage():
@@ -26,12 +26,15 @@ def process_usage():
     )
 
 
-def local_leg(pipe, stop, statement, tables, folder, threads, memory, remote=None):
+def local_leg(
+    pipe, stop, statement, tables, folder, threads, memory, remote=None, settings=None
+):
     path = Path(folder)
     started = time.monotonic()
     try:
         path.mkdir()
         db = engine(threads, memory, path / "spill")
+        apply_settings(db, settings or {})
 
         def interrupt():
             stop.wait()
@@ -83,6 +86,8 @@ def race(
     stop=None,
     remote=None,
     task_timeout=300,
+    pool_factory=Workers,
+    settings=None,
 ):
     if (
         not all(map(math.isfinite, (delay, timeout, task_timeout)))
@@ -98,8 +103,13 @@ def race(
 
     def publish(record):
         if store:
-            return store.commit(remote["prefix"] + "/result.json", record)
-        return commit(root / "result.json", record)
+            key = remote["prefix"] + "/result.json"
+            winner, _ = store.commit(key, record)
+            stamp = time.monotonic() - start
+            commit(root / "result.json", dict(winner, object_manifest=store.url(key)))
+            return winner, stamp
+        winner, _ = commit(root / "result.json", record)
+        return winner, time.monotonic() - start
 
     ctx = mp.get_context("spawn")
     local_stop = StopFlag(ctx)
@@ -118,10 +128,12 @@ def race(
             local_threads,
             memory // 2,
             remote,
+            settings,
         ),
     )
     events = queue.Queue()
     arm_usage = {}
+    network_pool = None
 
     def read_local():
         try:
@@ -135,15 +147,22 @@ def race(
             events.put(("local", None, "local process exited"))
 
     def distributed():
+        nonlocal network_pool
         pool = None
         try:
             db = engine(1, max(32, memory // 8), root / "planner-spill")
+            apply_settings(db, settings or {})
             bind_snapshot(db, tables)
             plan = Planner(db, tables, workers).compile(statement)
             db.close()
             if dist_stop.is_set():
                 raise InterruptedError()
-            pool = Workers(workers, threads - local_threads, memory - memory // 2, root)
+            pool = pool_factory(
+                workers, threads - local_threads, memory - memory // 2, root
+            )
+            if getattr(pool, "network", False):
+                network_pool = pool
+                pool.start_all(stop=dist_stop)
             exchange = (
                 {**remote, "prefix": remote["prefix"] + "/distributed"}
                 if remote
@@ -167,7 +186,13 @@ def race(
             if pool:
                 pool.close()
                 arm_usage["distributed"] = dict(
-                    workers=pool.usage, expected_pids=pool.pids
+                    workers=pool.usage,
+                    expected_pids=pool.pids,
+                    **(
+                        {"unconfirmed_nodes": sorted(pool.unconfirmed)}
+                        if getattr(pool, "network", False)
+                        else {}
+                    ),
                 )
 
     start = time.monotonic()
@@ -212,12 +237,13 @@ def race(
                     publish(dict(status="failed", errors=errors))
                     raise RuntimeError(errors)
                 continue
-            won, _ = publish(dict(status="complete", arm=arm, **value))
-            committed_at = time.monotonic() - start
+            won, committed_at = publish(dict(status="complete", arm=arm, **value))
             break
     finally:
         local_stop.set()
         dist_stop.set()
+        if network_pool is not None:
+            network_pool.retire()
         local.join(1)
         if local.is_alive():
             local.terminate()
@@ -274,5 +300,25 @@ def race(
         usage=arm_usage,
         errors=errors,
     )
+    if store and pool_factory is not Workers:
+        if started_dist is None:
+            record["overlap_observation"] = "not_launched"
+        elif overlap > 0:
+            record["overlap_observation"] = "confirmed_lower_bound"
+        else:
+            record["work_overlap_seconds"] = None
+            record["overlap_observation"] = "unobserved"
+        record["remote_retired_seconds"] = (
+            network_pool.retired_at - start
+            if network_pool and network_pool.retired_at is not None
+            else None
+        )
+        prefix = remote["prefix"] + "/" + loser + "/"
+        record["loser_stored_bytes_at_retirement"] = sum(
+            size for _, size in store.objects(prefix)
+        )
+        record["retirement_confirmed"] = not arm_usage.get("distributed", {}).get(
+            "unconfirmed_nodes"
+        )
     (root / "race.json").write_text(json.dumps(record))
     return won, record

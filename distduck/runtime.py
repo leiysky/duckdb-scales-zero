@@ -18,7 +18,13 @@ import duckdb
 from .diagnostic import split_copy
 from .objects import ObjectStore
 from .planner import INPUT
-from .storage import commit, files_sql, integer_wire_projection
+from .storage import (
+    apply_settings,
+    commit,
+    files_sql,
+    integer_wire_projection,
+    session_settings,
+)
 
 
 def engine(threads, memory_mb, scratch):
@@ -98,6 +104,7 @@ def run_attempt(db, job):
         block_reads=after.ru_inblock - usage.ru_inblock,
         block_writes=after.ru_oublock - usage.ru_oublock,
         identity=job["identity"],
+        settings=job.get("settings", {}),
         stage=stage["id"],
         task=task,
         attempt=attempt,
@@ -108,6 +115,10 @@ def run_attempt(db, job):
         started=start,
         finished=time.monotonic(),
     )
+    if "node" in job:
+        data["node"] = job["node"]
+        data["lease"] = job["lease"]
+        data["worker_elapsed_seconds"] = data.pop("finished") - data.pop("started")
     if "probe_inputs" in job:
         data["samples"] = samples
     if store:
@@ -120,7 +131,8 @@ def run_attempt(db, job):
         publish_start = time.monotonic()
         winner, created = store.commit(key, data)
         published = time.monotonic()
-        commit(base / "commit.json", winner)
+        if "node" not in job:
+            commit(base / "commit.json", winner)
         # Client-side receipt is ephemeral. Recovery reads only the durable manifest.
         winner = dict(
             winner,
@@ -144,12 +156,18 @@ def worker_loop(pipe, cancel, threads, memory_mb, scratch):
         db.interrupt()
 
     threading.Thread(target=interrupt, daemon=True).start()
+    defaults = session_settings(db)
+    active_settings = defaults
     pipe.send(("ready", os.getpid()))
     while True:
         job = pipe.recv()
         if job is None:
             return
         try:
+            settings = {**defaults, **job.get("settings", {})}
+            if settings != active_settings:
+                apply_settings(db, settings)
+                active_settings = settings
             winner, created = run_attempt(db, job)
             pipe.send(("ok", winner, created))
         except Exception as e:
@@ -224,6 +242,9 @@ class Workers:
                 pending.remove(pipe)
         self.idle = set(self.slots)
 
+    def events(self, timeout):
+        return wait(list(self.slots), timeout=timeout)
+
     def drop(self, pipe):
         proc = self.slots.pop(pipe)
         if proc.is_alive():
@@ -267,6 +288,19 @@ def execute(
         raise ValueError("staged reads need a remote split probe")
     if exchange_codec not in (None, "SNAPPY", "UNCOMPRESSED"):
         raise ValueError("unsupported exchange codec")
+    network = getattr(pool, "network", False)
+    if network:
+        if not remote:
+            raise ValueError("network workers require shared object storage")
+        base = ObjectStore(remote["endpoint"], remote["bucket"]).url()
+        if any(
+            not path.startswith(base)
+            for ref in plan["refs"]
+            for path in ref.get("files", [])
+        ):
+            raise ValueError(
+                "network workers require all input files in the shared bucket"
+            )
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
     identity = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
@@ -278,6 +312,7 @@ def execute(
     jobs = {(s["id"], task) for s in stages for task in range(s["tasks"])}
     committed, attempts, ready, busy, trace = {}, {}, set(), {}, []
     completed = set()
+    revoked_before_commit = set()
     # A reused pool has already emitted its ready messages in an earlier query.
     ready.update(getattr(pool, "idle", set()))
 
@@ -307,7 +342,7 @@ def execute(
                     if lo == hi:
                         bound[rid] = files_sql([], ref["schema"])
                     else:
-                        relation = files_sql([path], [])
+                        relation = files_sql([path], [], source=True)
                         bound[rid] = (
                             f"(SELECT * FROM {relation} WHERE "
                             f"file_row_group_number >= {lo} AND file_row_group_number < {hi})"
@@ -330,7 +365,7 @@ def execute(
                     source_ids.append(win["attempt"])
                 size += sum(r["bytes"] for r in chunks)
                 paths = [r["path"] for r in chunks]
-            bound[rid] = files_sql(paths, ref["schema"])
+            bound[rid] = files_sql(paths, ref["schema"], source="files" in ref)
             if split_probe and "stage" in ref:
                 name = f"__dd_probe_input_{rid}"
                 probe_inputs[name] = bound[rid]
@@ -345,6 +380,7 @@ def execute(
                 else {}
             ),
             identity=identity,
+            settings=plan.get("settings", {}),
             root=str(root),
             stage=stages[sid],
             task=tid,
@@ -356,6 +392,13 @@ def execute(
             roll_exchange=bool(remote) and sid != last_id,
         ), size
 
+    retryable = {
+        "IOException",
+        "TransientObjectError",
+        "RemoteDisconnected",
+        "TimeoutError",
+        "ConnectionResetError",
+    }
     waiting = set(jobs)
     dispatch = {}
     startup_failures = 0
@@ -385,7 +428,7 @@ def execute(
             except (BrokenPipeError, ConnectionResetError):
                 # EOF on this same pipe drives normal manifest-based recovery.
                 pass
-        for pipe in wait(list(pool.slots), timeout=0.1):
+        for pipe in pool.events(0.1):
             try:
                 msg = pipe.recv()
             except (EOFError, ConnectionError):
@@ -397,7 +440,7 @@ def execute(
                 ready.discard(pipe)
                 pool.drop(pipe)
                 startup_failures += 1
-                if startup_failures > 3:
+                if startup_failures > 3 and not network:
                     raise RuntimeError(
                         "worker pool repeatedly failed before accepting a task"
                     )
@@ -410,39 +453,69 @@ def execute(
                     task=key[1],
                     attempt=attempts[key],
                     pid=pool.slots[pipe].pid,
+                    **(
+                        {"node": pipe.name, "instance": pipe.instance}
+                        if network
+                        else {}
+                    ),
                     status=msg[0],
                     dispatch=start,
                     ack=time.monotonic(),
                 )
             )
-            if msg[0] == "ok":
-                complete(key, msg[1])
-                startup_failures = 0
-                ready.add(pipe)
-            elif msg[0] == "lost":
-                pool.drop(pipe)
-                pool.spawn()
-                path = root / f"s={key[0]}" / f"t={key[1]}" / "commit.json"
-                if remote:
-                    store = ObjectStore(remote["endpoint"], remote["bucket"])
-                    data = store.read_commit(
-                        remote["prefix"] + "/" + path.relative_to(root).as_posix()
+            if msg[0] in ("ok", "committed", "lost") or (network and msg[0] == "error"):
+                data = msg[1] if msg[0] == "ok" else None
+                if msg[0] == "lost":
+                    pool.drop(pipe)
+                    pool.spawn()
+                else:
+                    ready.add(pipe)
+                if msg[0] != "ok":
+                    path = root / f"s={key[0]}" / f"t={key[1]}" / "commit.json"
+                    if remote:
+                        store = ObjectStore(remote["endpoint"], remote["bucket"])
+                        data = store.read_commit(
+                            remote["prefix"] + "/" + path.relative_to(root).as_posix()
+                        )
+                    else:
+                        data = json.loads(path.read_text()) if path.exists() else None
+                if network and msg[0] == "lost" and data is None and pipe.lease:
+                    revoked_before_commit.add(pipe.lease)
+                if data is not None:
+                    if (data["identity"], data["stage"], data["task"]) != (
+                        identity,
+                        *key,
+                    ):
+                        raise ValueError("invalid committed task identity")
+                    if network:
+                        task_url = store.url(
+                            f"{remote['prefix']}/s={key[0]}/t={key[1]}/a={data['attempt']}/"
+                        )
+                        if any(
+                            not obj["path"].startswith(task_url)
+                            for bucket in data["buckets"]
+                            for obj in bucket
+                        ):
+                            raise ValueError(
+                                "committed file is outside its shared task attempt"
+                            )
+                    if (
+                        msg[0] == "committed"
+                        and data["attempt"] == msg[1]
+                        and msg[2] is not None
+                    ):
+                        data["manifest_request_seconds"] = msg[2]
+                    complete(key, data)
+                    startup_failures = 0
+                elif msg[0] == "committed":
+                    raise RuntimeError("worker acknowledged a missing manifest")
+                elif msg[0] == "error" and msg[1] not in retryable:
+                    raise RuntimeError(
+                        f"stage {key[0]} task {key[1]} {msg[1]}: {msg[2]}"
                     )
                 else:
-                    data = json.loads(path.read_text()) if path.exists() else None
-                if data is not None:
-                    if data["identity"] != identity:
-                        raise ValueError("invalid recovered commit")
-                    complete(key, data)
-                else:
                     waiting.add(key)
-            elif msg[1] in (
-                "IOException",
-                "TransientObjectError",
-                "RemoteDisconnected",
-                "TimeoutError",
-                "ConnectionResetError",
-            ):
+            elif msg[1] in retryable:
                 ready.add(pipe)
                 waiting.add(key)
             else:
@@ -469,5 +542,9 @@ def execute(
         files=files,
         schema=final["schema"],
     )
+    if network:
+        report["late_commits_after_loss"] = sum(
+            data.get("lease") in revoked_before_commit for data in committed.values()
+        )
     (root / "trace.json").write_text(json.dumps(report))
     return report

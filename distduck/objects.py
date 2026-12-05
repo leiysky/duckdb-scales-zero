@@ -67,12 +67,18 @@ class ObjectStore:
         return self.url(key)
 
     def read_commit(self, key):
-        try:
-            return json.loads(self.request("GET", key))
-        except ObjectError as error:
-            if error.status == 404:
-                return None
-            raise
+        for attempt in range(3):
+            try:
+                return json.loads(self.request("GET", key))
+            except (OSError, http.client.HTTPException) as error:
+                if isinstance(error, ObjectError):
+                    if error.status == 404:
+                        return None
+                    if error.status < 500:
+                        raise
+                if attempt == 2:
+                    raise
+                time.sleep(0.05 * (2**attempt))
 
     def commit(self, key, record):
         body = json.dumps(record).encode()
@@ -133,7 +139,7 @@ class ObjectStore:
             table["schema"] = [
                 r[:2]
                 for r in db.execute(
-                    "DESCRIBE FROM " + files_sql(table["files"], [])
+                    "DESCRIBE FROM " + files_sql(table["files"], [], source=True)
                 ).fetchall()
             ]
             if len(table["files"]) == 1:

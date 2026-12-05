@@ -35,7 +35,7 @@ def replay(db, plan, sequence, folder):
             ref = refs[int(match[1])]
             if "stage" in ref:
                 return f"__dd_resident_{ref['stage']}"
-            return files_sql(ref["files"], ref["schema"])
+            return files_sql(ref["files"], ref["schema"], source=True)
 
         sql = INPUT.sub(source, stage["sql"])
         start = time.monotonic()

@@ -72,6 +72,23 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(types, [(d[0], str(d[1])) for d in self.db.description])
         return result
 
+    def test_string_source_and_binary_exchange(self):
+        folder = self.root / "input" / "bin"
+        folder.mkdir()
+        for i in (0, 1):
+            self.db.execute(
+                "COPY (SELECT ? AS k, encode('FF') AS raw) TO ?",
+                [i, str(folder / f"{i}.parquet")],
+            )
+        self.db.execute("SET binary_as_string=true")
+        self.data = snapshot(self.db, self.root / "input")
+        bind_snapshot(self.db, self.data)
+        self.assertEqual(
+            self.db.execute("SELECT typeof(raw) FROM bin LIMIT 1").fetchone(),
+            ("VARCHAR",),
+        )
+        self.verify("SELECT from_hex(raw) AS b, sum(k) FROM bin GROUP BY b ORDER BY b")
+
     def test_worker_death(self):
         for fault in ("before_data", "before_commit", "lost_ack"):
             with self.subTest(fault=fault):

@@ -5,7 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from .ast import Syntax, fingerprint, flat, ident, nodes
-from .storage import files_sql
+from .storage import files_sql, session_settings
 
 
 @dataclass
@@ -93,7 +93,9 @@ class Planner:
         if result.lanes > 1:
             result = self.seal(result, "collect result")
         self.seal(result, "return result")
-        return dict(refs=self.refs, stages=self.stages)
+        return dict(
+            refs=self.refs, stages=self.stages, settings=session_settings(self.db)
+        )
 
     def alias(self, flow, ref):
         alias, columns = ref["alias"], ref["column_name_alias"]
