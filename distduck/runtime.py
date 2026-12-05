@@ -15,6 +15,7 @@ from pathlib import Path
 import duckdb
 
 from .diagnostic import split_copy
+from .objects import ObjectStore
 from .planner import INPUT
 from .storage import commit, files_sql, integer_wire_projection
 
@@ -27,6 +28,14 @@ def engine(threads, memory_mb, scratch):
             "temp_directory": str(scratch),
         }
     )
+
+
+def mark_work(path, stamp):
+    try:
+        with Path(path).open("x") as f:
+            f.write(str(stamp))
+    except FileExistsError:
+        pass
 
 
 def run_attempt(db, job):
@@ -43,16 +52,22 @@ def run_attempt(db, job):
     else:
         dest, flags = out / "b.parquet", ""
     start = time.monotonic()
+    if job.get("race_clock"):
+        mark_work(job["race_clock"], start)
     usage = resource.getrusage(resource.RUSAGE_SELF)
     if job.get("fault") == "before_data":
         os._exit(73)
     if "probe_inputs" in job:
         rows, samples = split_copy(db, job, sql, dest, flags, out)
     else:
-        sql = "SELECT * FROM " + integer_wire_projection("(" + sql + ")", stage["schema"])
+        sql = "SELECT * FROM " + integer_wire_projection(
+            "(" + sql + ")", stage["schema"]
+        )
         rows = db.execute(
             f"COPY ({sql}) TO ? (FORMAT parquet, RETURN_STATS{flags})", [str(dest)]
         ).fetchall()
+    remote = job.get("remote")
+    store = ObjectStore(remote["endpoint"], remote["bucket"]) if remote else None
     buckets = [[] for _ in range(stage["buckets"])]
     for path, count, size, _, _, partition, _ in rows:
         bucket = (
@@ -60,6 +75,11 @@ def run_attempt(db, job):
             if keys
             else (task if stage["mode"] == "keep" else 0)
         )
+        if store:
+            file = Path(path)
+            key = remote["prefix"] + "/" + file.relative_to(job["root"]).as_posix()
+            path = store.upload(key, file)
+            file.unlink()
         buckets[bucket].append(dict(path=path, rows=count, bytes=size))
     if job.get("fault") == "before_commit":
         os._exit(74)
@@ -81,7 +101,16 @@ def run_attempt(db, job):
     )
     if "probe_inputs" in job:
         data["samples"] = samples
-    winner, created = commit(base / "commit.json", data)
+    if store:
+        key = (
+            remote["prefix"]
+            + "/"
+            + (base / "commit.json").relative_to(job["root"]).as_posix()
+        )
+        winner, created = store.commit(key, data)
+        commit(base / "commit.json", winner)
+    else:
+        winner, created = commit(base / "commit.json", data)
     if winner["identity"] != job["identity"]:
         raise ValueError("task manifest belongs to a different plan/input")
     if job.get("fault") == "lost_ack":
@@ -200,7 +229,17 @@ class Workers:
         shutil.rmtree(self.scratch)
 
 
-def execute(plan, pool, root, stop=None, fault=None, timeout=300, split_probe=False):
+def execute(
+    plan,
+    pool,
+    root,
+    stop=None,
+    fault=None,
+    timeout=300,
+    remote=None,
+    race_clock=None,
+    split_probe=False,
+):
     """A task is runnable when every producer on each input edge has committed."""
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -229,8 +268,31 @@ def execute(plan, pool, root, stop=None, fault=None, timeout=300, split_probe=Fa
         for rid in inputs[sid]:
             ref = refs[rid]
             if "files" in ref:
-                paths = ref["files"][tid :: stages[sid]["tasks"]]
-                size += sum(Path(p).stat().st_size for p in paths)
+                lanes = stages[sid]["tasks"]
+                if ref.get("row_groups") and len(ref["files"]) == 1 and lanes > 1:
+                    count = ref["row_groups"]
+                    # Contiguous, disjoint ranges. The virtual group number pushes down into Parquet stats.
+                    # Give earlier lanes the remainder so small dimension tables start immediately.
+                    width, extra = divmod(count, lanes)
+                    lo = tid * width + min(tid, extra)
+                    hi = lo + width + (tid < extra)
+                    path = ref["files"][0]
+                    if lo == hi:
+                        bound[rid] = files_sql([], ref["schema"])
+                    else:
+                        relation = files_sql([path], [])
+                        bound[rid] = (
+                            f"(SELECT * FROM {relation} WHERE "
+                            f"file_row_group_number >= {lo} AND file_row_group_number < {hi})"
+                        )
+                        size += ref["sizes"][path] * (hi - lo) // count
+                        source_ids.append(dict(path=path, first_group=lo, end_group=hi))
+                    continue
+                paths = ref["files"][tid::lanes]
+                size += sum(
+                    ref["sizes"][p] if "sizes" in ref else Path(p).stat().st_size
+                    for p in paths
+                )
                 source_ids.extend(paths)
             else:
                 upstream = ref["stage"]
@@ -255,6 +317,8 @@ def execute(plan, pool, root, stop=None, fault=None, timeout=300, split_probe=Fa
             task=tid,
             sql=sql,
             inputs=source_ids,
+            remote=remote,
+            race_clock=race_clock,
         ), size
 
     waiting = set(jobs)
@@ -324,14 +388,26 @@ def execute(plan, pool, root, stop=None, fault=None, timeout=300, split_probe=Fa
                 pool.drop(pipe)
                 pool.spawn()
                 path = root / f"s={key[0]}" / f"t={key[1]}" / "commit.json"
-                if path.exists():
-                    data = json.loads(path.read_text())
+                if remote:
+                    store = ObjectStore(remote["endpoint"], remote["bucket"])
+                    data = store.read_commit(
+                        remote["prefix"] + "/" + path.relative_to(root).as_posix()
+                    )
+                else:
+                    data = json.loads(path.read_text()) if path.exists() else None
+                if data is not None:
                     if data["identity"] != identity:
                         raise ValueError("invalid recovered commit")
                     complete(key, data)
                 else:
                     waiting.add(key)
-            elif msg[1] == "IOException":
+            elif msg[1] in (
+                "IOException",
+                "TransientObjectError",
+                "RemoteDisconnected",
+                "TimeoutError",
+                "ConnectionResetError",
+            ):
                 ready.add(pipe)
                 waiting.add(key)
             else:

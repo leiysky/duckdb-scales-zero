@@ -56,3 +56,15 @@ PYTHONPATH=. python bench/attribution.py /data/sf10 /fixture/queries.json /fixtu
 PYTHONPATH=. python bench/resident.py /data/sf10 /fixture runs/paired runs/resident
 PYTHONPATH=. python bench/attribution_report.py runs/barriers runs/resident runs/paired runs/evidence
 ```
+
+## SF100 shared-object experiment
+
+Use the frozen eight original Parquet files from the #39 SF100 kit under a read-only input prefix. The service can expose these files from its backing directory. Stages split a single large table into contiguous Parquet row-group ranges according to its footer. Each worker uploads immutable exchange objects with a single PUT and publishes its task manifest with conditional PUT. Both forced execution and speculation publish the result manifest in the same service.
+
+Run the following once per independent 0, 5 and 20 ms service setting, using a new output directory. The latency argument records the configured value. The driver verifies SQL and answer hashes, table names, file sizes, row-group counts, output names, types and ordered row values. It records separate service counter snapshots for the input and query prefixes around each execution, before run-prefix cleanup. The source prefix must have no competing readers while measuring.
+
+```sh
+PYTHONPATH=. python bench/remote_suite.py "$ENDPOINT" bench frozen/sf100 /path/to/SF100-kit runs/sf100-5ms --latency-ms 5
+```
+
+Standalone and forced trials alternate within four blocks. Speculation on Q1, Q9, Q18 and Q21 uses a same-budget local pilot to set launch delays at 0%, 25% and 50% of its completion time. The driver records worker task start, local start and winner publication on the common monotonic clock for this single-host experiment. It requires positive observed overlap for each selected query. Service counters capture partial loser uploads and shared source reads. The local loser byte count covers local temporary files. Cross-host timing needs coordinator-side observations.

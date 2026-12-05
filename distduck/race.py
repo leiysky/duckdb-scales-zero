@@ -9,8 +9,9 @@ import threading
 import time
 from pathlib import Path
 
+from .objects import ObjectStore
 from .planner import Planner
-from .runtime import StopFlag, Workers, engine, execute
+from .runtime import StopFlag, Workers, engine, execute, mark_work
 from .storage import bind_snapshot, commit, integer_wire_projection
 
 
@@ -23,7 +24,7 @@ def process_usage():
     )
 
 
-def local_leg(pipe, stop, statement, tables, folder, threads, memory):
+def local_leg(pipe, stop, statement, tables, folder, threads, memory, remote=None):
     path = Path(folder)
     started = time.monotonic()
     try:
@@ -43,10 +44,16 @@ def local_leg(pipe, stop, statement, tables, folder, threads, memory):
         wire = integer_wire_projection(
             "(" + statement.rstrip().rstrip(";") + ")", schema
         )
+        mark_work(path / "work-start", time.monotonic())
         db.execute(
             "COPY (SELECT * FROM " + wire + ") TO ? (FORMAT parquet)", [str(dest)]
         )
-        pipe.send(("local", dict(files=[str(dest)], schema=schema), None))
+        output = str(dest)
+        if remote:
+            store = ObjectStore(remote["endpoint"], remote["bucket"])
+            output = store.upload(remote["prefix"] + "/local/result.parquet", dest)
+        mark_work(path / "work-end", time.monotonic())
+        pipe.send(("local", dict(files=[output], schema=schema), None))
     except Exception as e:
         pipe.send(("local", None, str(e)))
     finally:
@@ -61,12 +68,28 @@ def local_leg(pipe, stop, statement, tables, folder, threads, memory):
 
 
 def race(
-    statement, tables, root, workers, threads, memory, delay=3, timeout=300, stop=None
+    statement,
+    tables,
+    root,
+    workers,
+    threads,
+    memory,
+    delay=3,
+    timeout=300,
+    stop=None,
+    remote=None,
 ):
     if delay < 0 or timeout <= 0 or threads < workers + 1 or memory < 2 * workers:
         raise ValueError("invalid race delay or resource budget")
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
+    store = ObjectStore(remote["endpoint"], remote["bucket"]) if remote else None
+
+    def publish(record):
+        if store:
+            return store.commit(remote["prefix"] + "/result.json", record)
+        return commit(root / "result.json", record)
+
     ctx = mp.get_context("spawn")
     local_stop = StopFlag(ctx)
     dist_stop = threading.Event()
@@ -83,6 +106,7 @@ def race(
             root / "local",
             local_threads,
             memory // 2,
+            remote,
         ),
     )
     events = queue.Queue()
@@ -109,7 +133,20 @@ def race(
             if dist_stop.is_set():
                 raise InterruptedError()
             pool = Workers(workers, threads - local_threads, memory - memory // 2, root)
-            data = execute(plan, pool, root / "distributed", dist_stop)
+            exchange = (
+                {**remote, "prefix": remote["prefix"] + "/distributed"}
+                if remote
+                else None
+            )
+            data = execute(
+                plan,
+                pool,
+                root / "distributed",
+                dist_stop,
+                remote=exchange,
+                race_clock=root / "distributed-work-start",
+            )
+            mark_work(root / "distributed-work-end", time.monotonic())
             events.put(("distributed", {k: data[k] for k in ("files", "schema")}, None))
         except Exception as e:
             events.put(("distributed", None, str(e)))
@@ -134,7 +171,7 @@ def race(
             now = time.monotonic()
             if (stop and stop.is_set()) or now - start >= timeout:
                 state = "cancelled" if stop and stop.is_set() else "timed out"
-                commit(root / "result.json", dict(status=state))
+                publish(dict(status=state))
                 raise InterruptedError(state)
             overdue = now >= start + delay or "local" in errors
             # Drain a ready local completion before launching a new worker pool.
@@ -159,12 +196,10 @@ def race(
             if error is not None:
                 errors[arm] = error
                 if len(errors) == 2:
-                    commit(root / "result.json", dict(status="failed", errors=errors))
+                    publish(dict(status="failed", errors=errors))
                     raise RuntimeError(errors)
                 continue
-            won, _ = commit(
-                root / "result.json", dict(status="complete", arm=arm, **value)
-            )
+            won, _ = publish(dict(status="complete", arm=arm, **value))
             committed_at = time.monotonic() - start
             break
     finally:
@@ -186,6 +221,31 @@ def race(
     loser = "distributed" if won["arm"] == "local" else "local"
     loser_dir = root / loser
     loser_bytes = sum(p.stat().st_size for p in loser_dir.rglob("*") if p.is_file())
+
+    def clock(path):
+        return (
+            float(path.read_text()) - start
+            if path.is_file() and path.stat().st_size
+            else None
+        )
+
+    clocks = {
+        name: clock(root / path)
+        for name, path in (
+            ("local_work_start", "local/work-start"),
+            ("local_work_end", "local/work-end"),
+            ("distributed_work_start", "distributed-work-start"),
+            ("distributed_work_end", "distributed-work-end"),
+        )
+    }
+    # Bound overlap by the winner publication; do not count loser retirement.
+    starts = [clocks["local_work_start"], clocks["distributed_work_start"]]
+    ends = [clocks["local_work_end"], clocks["distributed_work_end"], committed_at]
+    overlap = (
+        max(0, min(x for x in ends if x is not None) - max(starts))
+        if all(x is not None for x in starts) and not errors
+        else 0
+    )
     if loser_dir.exists():
         shutil.rmtree(loser_dir)
     record = dict(
@@ -195,6 +255,8 @@ def race(
         commit=committed_at,
         reaped=retired_at,
         loser_bytes=loser_bytes,
+        work_overlap_seconds=overlap,
+        **clocks,
         usage=arm_usage,
         errors=errors,
     )
