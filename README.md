@@ -57,6 +57,6 @@ A successful run publishes `result.json`, which lists the result files and logic
 
 ## Benchmarks and license
 
-The benchmark guide covers public input generation, independent answer checks, overhead and compression experiments, and the shared service API. The workload is derived from TPC-H. Its measurements are not official TPC-H results and cannot be compared with published TPC-H results. [Benchmark guide](docs/benchmarks.md) · [TPC-H](https://www.tpc.org/tpch/)
+The benchmark guide covers public input generation, independent answer checks, overhead and compression experiments, and the shared service API. The workload is derived from TPC-H. Its measurements are not official TPC-H results and cannot be compared with published TPC-H results. [Benchmark guide](docs/benchmarks.md) · [Run a two-worker query with S1](docs/benchmarks.md#run-q1-against-s1-on-one-machine) · [TPC-H](https://www.tpc.org/tpch/)
 
 This project is available under the MIT License. [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
