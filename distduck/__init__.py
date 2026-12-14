@@ -56,11 +56,14 @@ def explain_query(
     stmt = sql.strip().removesuffix(";")
     with TemporaryDirectory() as scratch:
         db = engine(threads, memory_mb, scratch)
+        store = None
+        secrets = []
         try:
             validate_query(db, stmt)
             if remote:
                 store = ObjectStore.from_remote(remote)
                 tables = store.snapshot(db, str(snapshot_path))
+                secrets = store.configure_duckdb(db)
             else:
                 tables = snapshot(db, snapshot_path)
             bind_snapshot(db, tables)
@@ -68,6 +71,8 @@ def explain_query(
                 db, tables, workers, buckets=buckets, broadcast_mb=broadcast_mb
             ).compile(stmt)
         finally:
+            if store and secrets:
+                store.clear_duckdb(db, secrets)
             db.close()
     if fmt == "dict":
         return plan

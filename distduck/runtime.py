@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.connection import wait
 from pathlib import Path
 
@@ -100,20 +101,42 @@ def execute_attempt(db, job, store):
     remote = job.get("remote")
     upload_seconds = 0.0
     buckets = [[] for _ in range(stage["buckets"])]
-    for path, count, size, _, _, partition, _ in rows:
-        bucket = (
-            int(partition["__dd_bucket"])
-            if keys
-            else (task if stage["mode"] == "keep" else 0)
-        )
-        if store:
+    if store and len(rows) > 1:
+        upload_start = time.monotonic()
+
+        def upload_row(row):
+            path, count, size, _, _, partition, _ = row
+            bucket = (
+                int(partition["__dd_bucket"])
+                if keys
+                else (task if stage["mode"] == "keep" else 0)
+            )
             file = Path(path)
             key = remote["prefix"] + "/" + file.relative_to(job["root"]).as_posix()
-            upload_start = time.monotonic()
-            path = store.upload(key, file)
-            upload_seconds += time.monotonic() - upload_start
+            uploaded_url = store.upload(key, file)
             file.unlink()
-        buckets[bucket].append(dict(path=path, rows=count, bytes=size))
+            return bucket, dict(path=uploaded_url, rows=count, bytes=size)
+
+        with ThreadPoolExecutor(max_workers=min(8, len(rows))) as pool:
+            uploaded = list(pool.map(upload_row, rows))
+        upload_seconds = time.monotonic() - upload_start
+        for bucket, entry in uploaded:
+            buckets[bucket].append(entry)
+    else:
+        for path, count, size, _, _, partition, _ in rows:
+            bucket = (
+                int(partition["__dd_bucket"])
+                if keys
+                else (task if stage["mode"] == "keep" else 0)
+            )
+            if store:
+                file = Path(path)
+                key = remote["prefix"] + "/" + file.relative_to(job["root"]).as_posix()
+                upload_start = time.monotonic()
+                path = store.upload(key, file)
+                upload_seconds += time.monotonic() - upload_start
+                file.unlink()
+            buckets[bucket].append(dict(path=path, rows=count, bytes=size))
     if job.get("fault") == "before_commit":
         os._exit(74)
     after = resource.getrusage(resource.RUSAGE_SELF)
@@ -346,13 +369,13 @@ def execute(
         raise ValueError("task timeout must be positive and finite")
     if stage_probe_reads and not (remote and split_probe):
         raise ValueError("staged reads need a remote split probe")
-    if exchange_codec not in (None, "SNAPPY", "UNCOMPRESSED"):
+    if exchange_codec not in (None, "SNAPPY", "ZSTD", "UNCOMPRESSED"):
         raise ValueError("unsupported exchange codec")
     network = getattr(pool, "network", False)
     if network:
         if not remote:
             raise ValueError("network workers require shared object storage")
-        base = ObjectStore.from_remote(remote).url()
+        base = ObjectStore.from_remote(remote).duckdb_url()
         if any(
             not path.startswith(base)
             for ref in plan["refs"]
@@ -556,7 +579,7 @@ def execute(
                     ):
                         raise ValueError("invalid committed task identity")
                     if network:
-                        task_url = store.url(
+                        task_url = store.duckdb_url(
                             f"{remote['prefix']}/s={key[0]}/t={key[1]}/a={data['attempt']}/"
                         )
                         if any(

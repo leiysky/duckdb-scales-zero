@@ -120,6 +120,16 @@ def main(argv=None):
     p.add_argument("--object-endpoint", help="shared path-style object service origin")
     p.add_argument("--bucket", help="shared bucket for source tables and run outputs")
     p.add_argument("--s3-region", help="AWS S3 region for SigV4-authenticated buckets")
+    p.add_argument(
+        "--exchange-codec",
+        choices=["SNAPPY", "ZSTD", "UNCOMPRESSED"],
+        help="Parquet codec for intermediate shuffle stages (default SNAPPY on remote)",
+    )
+    p.add_argument(
+        "--cleanup-remote",
+        action="store_true",
+        help="delete intermediate and result objects under runs/<id>/ after printing rows",
+    )
     a = p.parse_args(argv)
 
     # Support `distduck <snapshot> <run_dir> -c "SELECT ..."` as well as `distduck <snapshot> <sql> <run>`.
@@ -174,11 +184,14 @@ def main(argv=None):
 
     with TemporaryDirectory() as scratch:
         db = engine(a.threads, a.memory_mb, scratch)
+        secrets = []
         try:
             validate_query(db, stmt)
             tables = (
                 store.snapshot(db, a.snapshot) if remote else snapshot(db, a.snapshot)
             )
+            if store:
+                secrets = store.configure_duckdb(db)
             bind_snapshot(db, tables)
             if explain_only:
                 plan = Planner(
@@ -216,13 +229,14 @@ def main(argv=None):
                 try:
                     if remote:
                         pool.start_all()
+                    codec = a.exchange_codec or ("SNAPPY" if remote else None)
                     data = execute(
                         plan,
                         pool,
                         a.run,
                         timeout=a.task_timeout,
                         remote=remote,
-                        exchange_codec="SNAPPY" if remote else None,
+                        exchange_codec=codec,
                     )
                     publish = store.commit if remote else commit
                     target = (
@@ -245,14 +259,11 @@ def main(argv=None):
             if remote and a.mode != "race":
                 result["object_manifest"] = store.url(remote["prefix"] + "/result.json")
                 commit(a.run / "result.json", result)
-            secrets = store.configure_duckdb(db) if store else []
-            try:
-                rows = db.execute(
-                    "SELECT * FROM " + files_sql(result["files"], result["schema"])
-                ).fetchall()
-            finally:
-                if store:
-                    store.clear_duckdb(db, secrets)
+            rows = db.execute(
+                "SELECT * FROM " + files_sql(result["files"], result["schema"])
+            ).fetchall()
+            if store and a.cleanup_remote:
+                store.delete_prefix(remote["prefix"] + "/")
             summary = {
                 **report,
                 "rows": len(rows),
@@ -264,6 +275,8 @@ def main(argv=None):
                 columns = [name for name, _ in result["schema"]]
                 _print_rows(columns, rows, a.format)
         finally:
+            if store and secrets:
+                store.clear_duckdb(db, secrets)
             db.close()
 
 
