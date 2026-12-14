@@ -68,7 +68,9 @@ uv run distduck runs/snapshot query.sql runs/my-query --task-timeout 600 --forma
 
 ## S3-compatible object storage
 
-`ObjectStore` works anonymously with path-style test servers such as [S1](https://github.com/leiysky/s1) and also supports zero-dependency AWS Signature Version 4 (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, and `--s3-region` / `AWS_REGION`) for AWS S3, S3 Express One Zone, Cloudflare R2, and MinIO. Both the coordinator and DuckDB workers automatically configure temporary S3 secrets when credentials are present.
+`ObjectStore` works anonymously with path-style test servers such as [S1](https://github.com/leiysky/s1) and also supports zero-dependency AWS Signature Version 4 (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, or automatic EC2 IMDSv2 IAM instance-role credentials, plus `--s3-region` / `AWS_REGION`) for AWS S3, S3 Express One Zone, Cloudflare R2, and MinIO. Both the coordinator and DuckDB workers automatically configure temporary `s3://` secrets when credentials are present. Pass `--exchange-codec {SNAPPY,ZSTD,UNCOMPRESSED}` to tune intermediate shuffle compression and `--cleanup-remote` to delete `runs/<id>/` objects after fetching results.
+
+Verified on **TPC-H SF1000 (1 TB / 231 GiB Parquet, 770 files)** across **16 × AWS Graviton4 (`i8g.2xlarge`, 128 vCPU, 1 TiB RAM)** over plain S3 Standard: **22 / 22 queries exact**, `879.24s` total (`29.82s` median, `13.71 GiB` max task RSS, `3.28×` 4→16 node speedup on Q01). See [SF1000 cloud benchmarks & deployment guide](docs/benchmarks.md#cloud-validation-tpc-h-sf1000-1-tb-on-16-aws-graviton4--s3-standard).
 
 ## How the implementation relates to the article
 
@@ -82,7 +84,7 @@ uv run distduck runs/snapshot query.sql runs/my-query --task-timeout 600 --forma
 
 ## Limitations
 
-- **Deployment.** Network workers have been verified on loopback and across macOS/Linux hosts; large cloud cluster scaling remains outside the automated CI matrix.
+- **Deployment.** Network workers have been verified on loopback, across macOS/Linux hosts, and on a 16-node AWS EC2 + S3 Standard cluster at TPC-H SF1000 (1 TB); cloud cluster tests remain outside the automated GitHub Actions CI matrix.
 - **Inputs and SQL.** Accepts one read-only `SELECT` over a frozen Parquet snapshot. DuckLake/Iceberg catalogs, DDL/DML writes, and `ROLLUP`/`CUBE` CTEs carrying DuckDB `AGGREGATE_STATE` across Parquet boundaries are outside the supported scope.
 - **Unpartitioned windows & skew.** Window functions with a shared `PARTITION BY` execute in parallel across workers; unpartitioned or disjoint-partition windows still gather to one lane. Under extreme hash-key skew, one hot bucket can dominate stage wall time.
 
