@@ -11,6 +11,7 @@ import os
 import queue
 import socket
 import ssl
+import sys
 import threading
 import time
 import uuid
@@ -132,6 +133,12 @@ class ControlHandler(BaseHTTPRequestHandler):
 class ControlServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
     def get_request(self):
         conn, peer = super().get_request()
