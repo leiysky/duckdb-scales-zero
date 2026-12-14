@@ -15,6 +15,10 @@ class Flow:
     lanes: int
     keys: tuple = ()
     bytes_est: int | None = None
+    is_source: bool = False
+    has_filter: bool = False
+    ref_id: int | None = None
+    key_source: tuple[int, tuple[str, ...]] | None = None
 
     def projected_keys(self, mapping):
         return (
@@ -22,6 +26,11 @@ class Flow:
             if all(k in mapping for k in self.keys)
             else ()
         )
+
+    def projected_key_source(self, mapping):
+        if self.key_source is not None and all(k in mapping for k in self.keys):
+            return self.key_source
+        return None
 
 
 INPUT = re.compile(r"\b__dd_input_(\d+)__\b")
@@ -84,6 +93,7 @@ class Planner:
         )
         self.refs = []
         self.stages = []
+        self.rf_edges = []
         self.needed = defaultdict(set)
         self.aggregates = {
             r[0]
@@ -98,10 +108,26 @@ class Planner:
         bound = INPUT.sub(lambda m: files_sql([], self.refs[int(m[1])]["schema"]), sql)
         return [row[:2] for row in self.db.execute("DESCRIBE " + bound).fetchall()]
 
-    def reference(self, record, lanes, keys=(), bytes_est=None):
+    def reference(
+        self,
+        record,
+        lanes,
+        keys=(),
+        bytes_est=None,
+        is_source=False,
+        key_source=None,
+    ):
         idx = len(self.refs)
         self.refs.append(record)
-        return Flow("SELECT * FROM " + token(idx), lanes, tuple(keys), bytes_est)
+        return Flow(
+            "SELECT * FROM " + token(idx),
+            lanes,
+            tuple(keys),
+            bytes_est,
+            is_source=is_source,
+            ref_id=idx,
+            key_source=key_source,
+        )
 
     def seal(self, flow, operation, keys=(), mode="hash"):
         schema = self.schema(flow.sql)
@@ -119,11 +145,18 @@ class Planner:
                 "schema": schema,
             }
         )
+        out_keys = flow.keys if mode == "keep" else tuple(keys)
+        ks = (
+            (idx, tuple(keys))
+            if keys
+            else (flow.key_source if mode == "keep" else None)
+        )
         return self.reference(
             {"stage": idx, "schema": schema},
             lanes,
-            flow.keys if mode == "keep" else keys,
+            out_keys,
             bytes_est=flow.bytes_est,
+            key_source=ks,
         )
 
     def broadcast(self, flow, kind, lanes):
@@ -142,11 +175,79 @@ class Planner:
         if result.lanes > 1:
             result = self.seal(result, "collect result")
         self.seal(result, "return result")
+        self._finalize_rf_edges()
         return {
             "refs": self.refs,
             "stages": self.stages,
+            "rf_edges": self.rf_edges,
             "settings": session_settings(self.db),
         }
+
+    def _finalize_rf_edges(self):
+        if not self.rf_edges:
+            return
+        # Map each stage to the ref IDs it consumes so we can verify AQE broadcast safety.
+        stage_input_refs = {
+            s["id"]: sorted({int(i) for i in INPUT.findall(s["sql"])})
+            for s in self.stages
+        }
+        ref_consumers = defaultdict(list)
+        for sid, rids in stage_input_refs.items():
+            for rid in rids:
+                ref_consumers[rid].append(sid)
+
+        producers_by_stage = defaultdict(dict)
+        for edge in self.rf_edges:
+            bs = edge["build_stage"]
+            ps = edge["probe_stage"]
+            bkeys = tuple(edge["build_keys"])
+            if bkeys not in producers_by_stage[bs]:
+                rf_id = len(producers_by_stage[bs])
+                prod = {"rf_id": rf_id, "keys": list(bkeys)}
+                producers_by_stage[bs][bkeys] = prod
+                self.stages[bs].setdefault("rf_producers", []).append(prod)
+            edge["rf_id"] = producers_by_stage[bs][bkeys]["rf_id"]
+
+            # AQE dynamic broadcast is safe only when build & probe have direct ref IDs,
+            # probe_ref has exactly one downstream stage whose non-broadcast stage inputs
+            # are solely {build_ref, probe_ref}, and build_ref is not shared with another
+            # non-broadcast input in that downstream stage.
+            aqe_ok = False
+            b_ref = edge.get("build_ref_id")
+            p_ref = edge.get("probe_ref_id")
+            if (
+                edge.get("aqe_broadcast_eligible")
+                and b_ref is not None
+                and p_ref is not None
+            ):
+                p_cons = ref_consumers.get(p_ref, [])
+                if len(p_cons) == 1:
+                    ds_sid = p_cons[0]
+                    ds_stage = self.stages[ds_sid]
+                    non_bcast_stage_refs = [
+                        r
+                        for r in stage_input_refs[ds_sid]
+                        if "stage" in self.refs[r] and not self.refs[r].get("broadcast")
+                    ]
+                    if (
+                        set(non_bcast_stage_refs) == {b_ref, p_ref}
+                        and ds_stage["mode"] != "keep"
+                    ):
+                        aqe_ok = True
+            edge["aqe_broadcast_eligible"] = aqe_ok
+            self.stages[ps].setdefault("rf_consumers", []).append(
+                {
+                    "rf_id": edge["rf_id"],
+                    "build_stage": bs,
+                    "build_keys": edge["build_keys"],
+                    "probe_keys": edge["probe_keys"],
+                    "join_type": edge["join_type"],
+                    "allow_null_match": bool(edge.get("allow_null_match")),
+                    "build_ref_id": b_ref,
+                    "probe_ref_id": p_ref,
+                    "aqe_broadcast_eligible": aqe_ok,
+                }
+            )
 
     def alias(self, flow, ref):
         alias, columns = ref["alias"], ref["column_name_alias"]
@@ -164,6 +265,9 @@ class Planner:
             flow.lanes,
             flow.projected_keys(mapping),
             flow.bytes_est,
+            is_source=flow.is_source,
+            has_filter=flow.has_filter,
+            key_source=flow.projected_key_source(mapping),
         )
 
     def _source_bytes(self, table, paths):
@@ -205,7 +309,10 @@ class Planner:
                 raise ValueError("scan does not match the input snapshot")
             bytes_est = self._source_bytes(table, paths)
             flow = self.reference(
-                {**table, "files": paths}, self.workers, bytes_est=bytes_est
+                {**table, "files": paths},
+                self.workers,
+                bytes_est=bytes_est,
+                is_source=True,
             )
         elif kind == "SUBQUERY":
             flow = self.select(ref["subquery"]["node"])
@@ -220,13 +327,36 @@ class Planner:
             return False
         if build.bytes_est is None or build.bytes_est > self.broadcast_bytes:
             return False
-        return probe.bytes_est is None or probe.bytes_est > build.bytes_est * 4
+        if probe.bytes_est is None or probe.bytes_est > build.bytes_est * 4:
+            return True
+        # When both inputs are already tiny (e.g. nation x region), broadcast the smaller one.
+        return (
+            probe.bytes_est <= self.broadcast_bytes
+            and build.bytes_est <= probe.bytes_est
+        )
+
+    def _resolve_build_stage(self, flow, join_keys):
+        if flow.ref_id is not None and "stage" in self.refs[flow.ref_id]:
+            return self.refs[flow.ref_id]["stage"], list(join_keys), flow.ref_id
+        if flow.key_source is not None:
+            sid, skeys = flow.key_source
+            if len(skeys) == len(join_keys):
+                return sid, list(skeys), None
+        # Co-partitioned upstream stage wrapped in projection/filter without re-sealing.
+        rids = sorted({int(i) for i in INPUT.findall(flow.sql)})
+        if len(rids) == 1 and "stage" in self.refs[rids[0]]:
+            sid = self.refs[rids[0]]["stage"]
+            st = self.stages[sid]
+            if len(st["keys"]) == len(join_keys) and st["keys"]:
+                return sid, list(st["keys"]), None
+        return None, None, None
 
     def join(self, ref):
         left, right = self.relation(ref["left"]), self.relation(ref["right"])
         condition = ref.get("condition")
         kind = ref["join_type"]
         keys = [[], []]
+        has_not_distinct = False
         schemas = [dict(self.schema(f.sql)) for f in (left, right)]
 
         def conjuncts(n):
@@ -255,6 +385,8 @@ class Planner:
                 and right_column in schemas[1]
                 and schemas[0][left_column] == schemas[1][right_column]
             ):
+                if c["type"] == "COMPARE_NOT_DISTINCT_FROM":
+                    has_not_distinct = True
                 keys[0].append(ident(left_column))
                 keys[1].append(ident(right_column))
 
@@ -263,6 +395,9 @@ class Planner:
                 return flow
             return self.seal(flow, f"{kind} {side} exchange", columns)
 
+        left_est, right_est = left.bytes_est, right.bytes_est
+        left_src, right_src = left.is_source, right.is_source
+        left_filt, right_filt = left.has_filter, right.has_filter
         broadcast_side = None
         if keys[0]:
             if kind in ("INNER", "LEFT", "SEMI", "ANTI", "MARK") and (
@@ -276,8 +411,86 @@ class Planner:
                 left = self.broadcast(left, kind, right.lanes)
                 broadcast_side = "left"
             else:
+                left_pre_ref, right_pre_ref = left.ref_id, right.ref_id
                 left = exchange(left, "left", keys[0])
                 right = exchange(right, "right", keys[1])
+                left_sealed = left.ref_id is not None and left.ref_id != left_pre_ref
+                right_sealed = (
+                    right.ref_id is not None and right.ref_id != right_pre_ref
+                )
+                if kind != "MARK":
+                    can_r_to_l = left_sealed and kind in (
+                        "INNER",
+                        "SEMI",
+                        "RIGHT",
+                        "RIGHT_SEMI",
+                        "RIGHT_ANTI",
+                    )
+                    can_l_to_r = right_sealed and kind in (
+                        "INNER",
+                        "LEFT",
+                        "ANTI",
+                        "RIGHT_SEMI",
+                    )
+                    direction = None
+                    if can_r_to_l and not can_l_to_r:
+                        direction = "r_to_l"
+                    elif can_l_to_r and not can_r_to_l:
+                        direction = "l_to_r"
+                    elif can_r_to_l and can_l_to_r:
+                        if left_src and right_src and left_filt != right_filt:
+                            direction = "r_to_l" if right_filt else "l_to_r"
+                        elif left_est is not None and right_est is not None:
+                            direction = "l_to_r" if left_est < right_est else "r_to_l"
+                        elif left_src and not right_src:
+                            direction = "r_to_l"
+                        elif right_src and not left_src:
+                            # Keep small dimension scans (<= 512 MiB, e.g. supplier) as build.
+                            direction = (
+                                "r_to_l"
+                                if right_est is not None
+                                and right_est <= 512 * 1024 * 1024
+                                else "l_to_r"
+                            )
+                        else:
+                            direction = "r_to_l"
+                    if direction == "r_to_l":
+                        bs, bkeys, bref = self._resolve_build_stage(right, keys[1])
+                        ps = self.refs[left.ref_id]["stage"]
+                        if bs is not None and bs != ps:
+                            self.rf_edges.append(
+                                {
+                                    "build_stage": bs,
+                                    "probe_stage": ps,
+                                    "build_keys": bkeys,
+                                    "probe_keys": list(keys[0]),
+                                    "join_type": kind,
+                                    "allow_null_match": has_not_distinct,
+                                    "build_ref_id": bref,
+                                    "probe_ref_id": left.ref_id,
+                                    "aqe_broadcast_eligible": (not has_not_distinct)
+                                    and kind in ("INNER", "LEFT", "SEMI", "ANTI"),
+                                }
+                            )
+                    elif direction == "l_to_r":
+                        bs, bkeys, bref = self._resolve_build_stage(left, keys[0])
+                        ps = self.refs[right.ref_id]["stage"]
+                        if bs is not None and bs != ps:
+                            self.rf_edges.append(
+                                {
+                                    "build_stage": bs,
+                                    "probe_stage": ps,
+                                    "build_keys": bkeys,
+                                    "probe_keys": list(keys[1]),
+                                    "join_type": kind,
+                                    "allow_null_match": has_not_distinct,
+                                    "build_ref_id": bref,
+                                    "probe_ref_id": right.ref_id,
+                                    "aqe_broadcast_eligible": (not has_not_distinct)
+                                    and kind
+                                    in ("INNER", "RIGHT", "RIGHT_SEMI", "RIGHT_ANTI"),
+                                }
+                            )
         elif kind == "FULL":
             left = self.seal(left, "FULL left gather")
             right = self.seal(right, "FULL right gather")
@@ -301,17 +514,32 @@ class Planner:
         join = f"JOIN BY (TYPE {kind})" if condition else "CROSS JOIN"
         if kind == "FULL":
             output_keys = ()
+            out_ks = None
         elif broadcast_side == "left" or kind.startswith("RIGHT"):
             output_keys = right.keys
+            out_ks = right.key_source
         elif broadcast_side == "right" or keys[0]:
             output_keys = left.keys
+            out_ks = left.key_source
         else:
             output_keys = left.keys or right.keys
+            out_ks = left.key_source if left.keys else right.key_source
+        out_bytes = None
+        if (
+            self.broadcast_bytes > 0
+            and kind in ("INNER", "SEMI", "RIGHT_SEMI")
+            and left_est is not None
+            and right_est is not None
+            and left_est <= self.broadcast_bytes
+            and right_est <= self.broadcast_bytes
+        ):
+            out_bytes = min(left_est, right_est)
         return Flow(
             f"SELECT {cols} FROM ({left.sql}) l {join} ({right.sql}) r{on}",
             left.lanes,
             output_keys,
-            bytes_est=None,
+            bytes_est=out_bytes,
+            key_source=out_ks,
         )
 
     def _compile_ctes(self, n):
@@ -483,6 +711,9 @@ class Planner:
                 src.lanes,
                 src.keys,
                 src.bytes_est,
+                is_source=src.is_source,
+                has_filter=True,
+                key_source=src.key_source,
             )
         exprs = list(n["select_list"])
         labels = [
@@ -611,6 +842,11 @@ class Planner:
             src.lanes,
             src.projected_keys(mapping),
             None if (groups or aggs or has_window) else src.bytes_est,
+            is_source=src.is_source and not (groups or aggs or has_window),
+            has_filter=src.has_filter and not (groups or aggs or has_window),
+            key_source=None
+            if (groups or aggs or has_window)
+            else src.projected_key_source(mapping),
         )
         if post_distinct and flow.lanes > 1:
             out_cols = [ident(name) for name in labels]

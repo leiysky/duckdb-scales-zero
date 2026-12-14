@@ -62,6 +62,12 @@ def format_plan_text(plan, *, show_sql=False) -> str:
         )
         if in_desc:
             lines.append(f"         inputs : {in_desc}")
+        rf_cons = stage.get("rf_consumers") or []
+        if rf_cons:
+            rf_desc = ", ".join(
+                f"S{c['build_stage']}({', '.join(c['probe_keys'])})" for c in rf_cons
+            )
+            lines.append(f"         rf     : <- {rf_desc}")
         lines.append(f"         output : ({cols})")
         if show_sql:
             lines.append(f"         sql    : {stage['sql']}")
@@ -92,6 +98,8 @@ def format_plan_mermaid(plan) -> str:
                 safe = label.replace('"', "'")
                 lines.append(f'    {src_id}[("{safe}")]')
                 lines.append(f"    {src_id} --> {sid}")
+        for c in stage.get("rf_consumers") or []:
+            lines.append(f'    S{c["build_stage"]} -. "RF" .-> {sid}')
         if stage["id"] == stages[-1]["id"]:
             lines.append(f'    {sid} -->|"{ex}"| OUT(["Result"])')
     return "\n".join(lines)
