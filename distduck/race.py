@@ -35,6 +35,9 @@ def local_leg(
         path.mkdir()
         db = engine(threads, memory, path / "spill")
         apply_settings(db, settings or {})
+        store = ObjectStore.from_remote(remote) if remote else None
+        if store:
+            store.configure_duckdb(db)
 
         def interrupt():
             stop.wait()
@@ -56,8 +59,7 @@ def local_leg(
         )
         mark_work(path / "sql-end", time.monotonic())
         output = str(dest)
-        if remote:
-            store = ObjectStore(remote["endpoint"], remote["bucket"])
+        if store:
             output = store.upload(remote["prefix"] + "/local/result.parquet", dest)
         mark_work(path / "work-end", time.monotonic())
         pipe.send(("local", dict(files=[output], schema=schema), None))
@@ -99,7 +101,7 @@ def race(
         raise ValueError("invalid race delay or resource budget")
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=False)
-    store = ObjectStore(remote["endpoint"], remote["bucket"]) if remote else None
+    store = ObjectStore.from_remote(remote) if remote else None
 
     def publish(record):
         if store:

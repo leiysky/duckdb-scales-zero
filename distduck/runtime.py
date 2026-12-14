@@ -56,19 +56,12 @@ def run_attempt(db, job):
     if not remote:
         return execute_attempt(db, job, None)
     tag = job.get("attempt_tag")
-    store = ObjectStore(remote["endpoint"], remote["bucket"], tag)
-    if not tag:
-        return execute_attempt(db, job, store)
-    # DuckDB applies the header to HTTP reads within this anonymous benchmark bucket.
-    db.execute(
-        "CREATE OR REPLACE TEMPORARY SECRET dd_attempt (TYPE HTTP, SCOPE ?, "
-        "EXTRA_HTTP_HEADERS map(['x-goose-attempt'], [?]))",
-        [store.url(), tag],
-    )
+    store = ObjectStore.from_remote(remote, attempt_tag=tag)
+    secrets = store.configure_duckdb(db)
     try:
         return execute_attempt(db, job, store)
     finally:
-        db.execute("DROP TEMPORARY SECRET dd_attempt")
+        store.clear_duckdb(db, secrets)
 
 
 def execute_attempt(db, job, store):
@@ -179,34 +172,44 @@ def execute_attempt(db, job, store):
 def worker_loop(pipe, cancel, threads, memory_mb, scratch):
     spill = Path(scratch) / f"spill-{os.getpid()}"
     db = engine(threads, memory_mb, spill)
+    closed = threading.Event()
+    db_lock = threading.Lock()
 
     def interrupt():
         cancel.wait()
-        db.interrupt()
+        with db_lock:
+            if not closed.is_set():
+                db.interrupt()
 
     threading.Thread(target=interrupt, daemon=True).start()
     defaults = session_settings(db)
     active_settings = defaults
     pipe.send(("ready", os.getpid()))
-    while True:
-        job = pipe.recv()
-        if job is None:
-            return
-        if job == "reset_engine":
+    try:
+        while True:
+            job = pipe.recv()
+            if job is None:
+                return
+            if job == "reset_engine":
+                with db_lock:
+                    db.close()
+                    db = engine(threads, memory_mb, spill)
+                active_settings = defaults
+                pipe.send(("reset_engine", os.getpid(), peak_rss_bytes()))
+                continue
+            try:
+                settings = {**defaults, **job.get("settings", {})}
+                if settings != active_settings:
+                    apply_settings(db, settings)
+                    active_settings = settings
+                winner, created = run_attempt(db, job)
+                pipe.send(("ok", winner, created))
+            except Exception as e:
+                pipe.send(("error", type(e).__name__, str(e)))
+    finally:
+        with db_lock:
+            closed.set()
             db.close()
-            db = engine(threads, memory_mb, spill)
-            active_settings = defaults
-            pipe.send(("reset_engine", os.getpid(), peak_rss_bytes()))
-            continue
-        try:
-            settings = {**defaults, **job.get("settings", {})}
-            if settings != active_settings:
-                apply_settings(db, settings)
-                active_settings = settings
-            winner, created = run_attempt(db, job)
-            pipe.send(("ok", winner, created))
-        except Exception as e:
-            pipe.send(("error", type(e).__name__, str(e)))
 
 
 def worker(pipe, cancel, threads, memory_mb, scratch):
@@ -349,7 +352,7 @@ def execute(
     if network:
         if not remote:
             raise ValueError("network workers require shared object storage")
-        base = ObjectStore(remote["endpoint"], remote["bucket"]).url()
+        base = ObjectStore.from_remote(remote).url()
         if any(
             not path.startswith(base)
             for ref in plan["refs"]
@@ -538,7 +541,7 @@ def execute(
                 if msg[0] != "ok":
                     path = root / f"s={key[0]}" / f"t={key[1]}" / "commit.json"
                     if remote:
-                        store = ObjectStore(remote["endpoint"], remote["bucket"])
+                        store = ObjectStore.from_remote(remote)
                         data = store.read_commit(
                             remote["prefix"] + "/" + path.relative_to(root).as_posix()
                         )
