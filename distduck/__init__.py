@@ -98,6 +98,10 @@ def run_query(
     overwrite: bool = False,
     task_timeout: float = 300,
     race_timeout: float = 300,
+    rf_mode: str = "auto",
+    rf_semi_max_rows: int = 2_000_000,
+    rf_bloom_words: int | None = None,
+    aqe_broadcast_mb: float = 8.0,
 ) -> QueryResult:
     """Execute a read-only SELECT query over a frozen Parquet snapshot."""
     stmt = sql.strip().removesuffix(";")
@@ -136,7 +140,16 @@ def run_query(
                     ).compile(stmt)
                     pool = Workers(workers, threads, memory_mb, scratch)
                     try:
-                        trace = execute(plan, pool, target_dir, timeout=task_timeout)
+                        trace = execute(
+                            plan,
+                            pool,
+                            target_dir,
+                            timeout=task_timeout,
+                            rf_mode=rf_mode,
+                            rf_semi_max_rows=rf_semi_max_rows,
+                            rf_bloom_words=rf_bloom_words,
+                            aqe_broadcast_mb=aqe_broadcast_mb,
+                        )
                         result, _ = commit(
                             target_dir / "result.json",
                             {

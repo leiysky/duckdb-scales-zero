@@ -105,6 +105,29 @@ def main(argv=None):
         help="broadcast join threshold in MiB (default 8; set 0 to disable)",
     )
     p.add_argument(
+        "--rf-mode",
+        choices=["auto", "off", "minmax", "semi", "bloom"],
+        default="auto",
+        help="cross-stage runtime filter mode (default auto)",
+    )
+    p.add_argument(
+        "--rf-semi-max-rows",
+        type=int,
+        default=2_000_000,
+        help="max build rows for exact Tier 1 semi-join pushdown in auto mode (default 2000000)",
+    )
+    p.add_argument(
+        "--rf-bloom-words",
+        type=int,
+        help="override 64-bit word count for Tier 2 blocked Bloom filter (power of 2 >= 1024)",
+    )
+    p.add_argument(
+        "--aqe-broadcast-mb",
+        type=float,
+        default=8.0,
+        help="post-stage AQE dynamic broadcast threshold in MiB (default 8; set 0 to disable)",
+    )
+    p.add_argument(
         "--overwrite",
         action="store_true",
         help="remove an existing run directory before executing",
@@ -237,6 +260,10 @@ def main(argv=None):
                         timeout=a.task_timeout,
                         remote=remote,
                         exchange_codec=codec,
+                        rf_mode=a.rf_mode,
+                        rf_semi_max_rows=a.rf_semi_max_rows,
+                        rf_bloom_words=a.rf_bloom_words,
+                        aqe_broadcast_mb=a.aqe_broadcast_mb,
                     )
                     publish = store.commit if remote else commit
                     target = (
