@@ -28,27 +28,17 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
       - run: uv run python -m unittest discover -s tests -v
-      - name: Generate SF0.1 inputs and verify a two-worker query
+      - name: Verify all 22 TPC-H SF0.1 queries and CLI modes
         shell: bash
         run: |
+          set -euo pipefail
           uv run python bench/make_inputs.py runs/smoke --sf 0.1
-          uv run distduck runs/smoke/snapshot runs/smoke/statements/parquet/Q01.sql runs/query \
-            --workers 2 --threads 4 --memory-mb 1024
-          uv run python - <<'PY'
-          import gzip
-          import json
-          from pathlib import Path
-
-          import duckdb
-          from distduck.storage import files_sql
-
-          result = json.loads(Path("runs/query/result.json").read_text())
-          with duckdb.connect() as db:
-              actual = db.sql("FROM " + files_sql(result["files"], result["schema"])).fetchall()
-          from sys import path
-          path.insert(0, "bench")
-          from check import compare
-          from paired import decode
-          with gzip.open("runs/smoke/oracle/Q01.json.gz", "rt") as f:
-              compare(json.load(f, object_hook=decode), actual)
-          PY
+          uv run distduck runs/smoke/snapshot runs/smoke/statements/parquet/Q03.sql \
+            --workers 4 --explain
+          uv run distduck runs/smoke/snapshot runs/smoke/statements/parquet/Q03.sql \
+            --workers 4 --explain-mermaid
+          uv run distduck runs/smoke/snapshot runs/cli-inline \
+            -c "SELECT l_returnflag, COUNT(*) AS cnt FROM lineitem GROUP BY 1 ORDER BY 1" \
+            --workers 2 --threads 4 --memory-mb 1024 --format table --overwrite
+          uv run python bench/check.py runs/smoke/snapshot runs/smoke/queries.json \
+            runs/tpch-check --workers 2

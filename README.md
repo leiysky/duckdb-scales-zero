@@ -1,62 +1,98 @@
 # duckdb-scales-zero
 
-An independent reference implementation of the distributed execution model described by DuckLabs. A Python coordinator splits a DuckDB query into stages, runs them in separate DuckDB worker processes, and exchanges intermediate results through files. This project has no affiliation with or endorsement from the DuckDB Foundation or DuckDB Labs. [DuckLabs architecture article](https://ducklabs.com/news/2026/12/01/duckdb-scales)
+An independent, readable reference implementation of the distributed DuckDB execution model described by DuckLabs. A Python coordinator compiles a DuckDB optimized logical plan into self-contained SQL stages, runs them across independent DuckDB worker processes, and exchanges intermediate Parquet data exclusively through shared storage (local filesystem, [S1](https://github.com/leiysky/s1), or S3-compatible object stores). This project has no affiliation with or endorsement from the DuckDB Foundation or DuckDB Labs. [DuckLabs architecture article](https://ducklabs.com/news/2026/12/01/duckdb-scales)
 
-The default launcher starts workers on the coordinator machine. For network execution, start a worker daemon on each host and give all hosts access to the same object store. [Run network workers](docs/network-workers.md)
+The default launcher runs worker processes on the coordinator machine. For multi-host execution, start a worker daemon on each host against a shared object store. [Architecture guide](docs/architecture.md) · [Run network workers](docs/network-workers.md)
 
-## Run your first query
+## Quick start
 
-Run the commands from the repository root with uv and a local filesystem that supports hard links. The project requires Python 3.11 or later. DuckDB is pinned to 2.0.1 because the coordinator uses that version's optimized-plan SQL exporter and parser. The following commands install the CLI, generate eight tables and 22 queries, and run a grouped aggregation on two workers. The generator installs DuckDB's `tpch` extension on first use, which requires network access or a previously installed matching extension. [Install uv](https://docs.astral.sh/uv/getting-started/installation/)
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). DuckDB is pinned to `2.0.1` because the coordinator relies on that version's `EXPLAIN (SQL)` exporter and parser.
 
 ```sh
 uv sync --locked
-uv run python bench/make_inputs.py runs/sf1 --sf 1
-uv run distduck runs/sf1/snapshot runs/sf1/statements/parquet/Q01.sql runs/q01 \
-  --workers 2 --threads 4 --memory-mb 1024 --print-rows
+uv run python bench/make_inputs.py runs/sf01 --sf 0.1
+
+# Inspect the compiled distributed stage DAG without launching workers
+uv run distduck runs/sf01/snapshot runs/sf01/statements/parquet/Q03.sql \
+  --workers 4 --explain
+
+# Run a distributed query and render an aligned table
+uv run distduck runs/sf01/snapshot runs/sf01/statements/parquet/Q01.sql runs/q01 \
+  --workers 2 --threads 4 --memory-mb 1024 --format table --overwrite
+
+# Or run inline SQL directly with -c
+uv run distduck runs/sf01/snapshot runs/inline \
+  -c "SELECT l_returnflag, COUNT(*) AS cnt, SUM(l_extendedprice) AS rev
+      FROM lineitem GROUP BY l_returnflag ORDER BY l_returnflag" \
+  --workers 2 --threads 4 --memory-mb 1024 --format table --overwrite
 ```
 
-The summary reports `"winner": "distributed"` and `"rows": 4`. Four rows follow, with return-flag and line-status pairs `A/F`, `N/F`, `N/O` and `R/F`. For a smaller dataset, use `--sf 0.1` and a fresh directory. Every query run also requires a fresh output directory.
+For larger local benchmarks, generate `--sf 1` or `--sf 10`. Pass `--explain-sql` to print each stage's generated DuckDB SQL, or `--explain-mermaid` to emit a Mermaid flowchart.
 
-To try speculation, run the same statement in a second directory. The local query starts immediately. When its delay expires, the coordinator starts the distributed plan if the local result is still pending. The first published result wins.
+### Speculative race mode
+
+In `--mode race`, the local DuckDB process starts immediately; if it has not finished after `--delay` seconds, the coordinator launches the distributed plan in parallel. Whichever leg publishes `result.json` first wins, and the losing leg is cancelled and cleaned up:
 
 ```sh
-uv run distduck runs/sf1/snapshot runs/sf1/statements/parquet/Q01.sql runs/q01-race \
-  --mode race --delay 0.1 --workers 2 --threads 4 --memory-mb 1024
-uv run python -m unittest discover -s tests -v
+uv run distduck runs/sf01/snapshot runs/sf01/statements/parquet/Q01.sql runs/q01-race \
+  --mode race --delay 0.1 --workers 2 --threads 4 --memory-mb 1024 --overwrite
+```
+
+### Python API
+
+```python
+from distduck import explain_query, run_query
+
+print(explain_query("runs/sf01/snapshot", "SELECT COUNT(*) FROM lineitem", workers=4))
+
+result = run_query(
+    "runs/sf01/snapshot",
+    "SELECT l_returnflag, COUNT(*) AS cnt FROM lineitem GROUP BY 1 ORDER BY 1",
+    workers=2,
+    threads=4,
+    memory_mb=1024,
+)
+print(result.winner, result.stages, result.rows)
 ```
 
 ## Bring your own Parquet tables
 
-Place one `<table>.parquet` file per table in a source directory. Preparation checks schema and row multiplicities against the rewritten files, then records their SHA-256 hashes. The CLI also accepts an existing snapshot laid out as `snapshot/<table>/*.parquet`. Keep the snapshot immutable throughout each run.
+Place one `<table>.parquet` file per table in a source directory (or point directly at an existing `snapshot/<table>/*.parquet` directory). Keep the snapshot immutable throughout each run.
 
 ```sh
 uv run python bench/prepare.py data/original runs/snapshot
-uv run distduck runs/snapshot query.sql runs/my-query --task-timeout 600 --print-rows
+uv run distduck runs/snapshot query.sql runs/my-query --task-timeout 600 --format table
 ```
 
-Use a single trusted analytic `SELECT` statement. The tested workload covers scans, filters, joins, CTEs, aggregates, sorting and limits. The compiler implements a subset of DuckDB's exported plans. Run queries with the OS and storage permissions appropriate for their inputs. `--threads` and `--memory-mb` specify aggregate execution budgets; each worker gets its share. The coordinator and OS cache use additional memory. `--task-timeout` sets the per-attempt deadline in seconds, and `--race-timeout` sets the overall speculative-query deadline. Both default to 300 seconds.
+`--threads` and `--memory-mb` specify aggregate execution budgets divided across workers. `--broadcast-mb` controls the small-table broadcast join threshold (default `8` MiB; set `0` to force hash exchanges). `--task-timeout` and `--race-timeout` default to 300 seconds.
 
-A successful run publishes `result.json`, which lists the result files and logical column types. A forced run also writes `plan.json`, `trace.json` and immutable per-task outputs. In race mode, worker outputs live under the winning path and `race.json` records launch, publication and retirement times. Plans and traces can contain SQL, input paths and storage locations. Benchmark scripts check returned rows and types before reclaiming intermediate data.
+## S3-compatible object storage
+
+`ObjectStore` works anonymously with path-style test servers such as [S1](https://github.com/leiysky/s1) and also supports zero-dependency AWS Signature Version 4 (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, and `--s3-region` / `AWS_REGION`) for AWS S3, S3 Express One Zone, Cloudflare R2, and MinIO. Both the coordinator and DuckDB workers automatically configure temporary S3 secrets when credentials are present.
 
 ## How the implementation relates to the article
 
 | Origin | Behavior |
 | --- | --- |
-| Described in the article | A coordinator divides an optimized logical plan into stages. Workers plan self-contained SQL locally, execute it with multiple threads and exchange intermediate files through shared storage. |
-| Described in the article | Grouped aggregations produce partial results and hash them into buckets. A local query races a delayed distributed copy. Failed tasks can retry, and the first successful commit wins. |
-| Our choice | The coordinator uses `EXPLAIN (SQL)` and DuckDB's parser to build worker statements. It schedules ready tasks by estimated input size. A downstream stage waits for all producers on each required edge. |
-| Our choice | Equijoins can reuse compatible hash partitions. Some scalar or MARK joins broadcast one input. Global ordering and limits collect their inputs. Local and remote exchange use Parquet with explicit schema restoration for 128-bit integers. |
-| Our choice | Local manifests use atomic hard-link creation. Shared-store manifests use conditional PUT. Task attempts have distinct output keys; a lost acknowledgement can be recovered from the committed manifest. |
+| Described in the article | A coordinator divides an optimized logical plan into stages. Workers plan self-contained SQL locally, execute with multiple threads, and exchange intermediate Parquet files through shared storage. |
+| Described in the article | Grouped aggregations emit partial states and hash-partition into buckets. A local query races a delayed distributed plan. Failed tasks retry and the first atomic commit wins. |
+| Our choice | The coordinator uses DuckDB 2.0.1 `EXPLAIN (SQL)` and `json_serialize_sql` to build worker statements, scheduling ready tasks by estimated input bytes. |
+| Our choice | Supports two-stage partial aggregates (including `FILTER`, `bool_*`, `bit_*`, `any_value`), size-aware broadcast joins and co-partitioned equijoins, parallel `WINDOW (PARTITION BY ...)`, distributed Top-K pushdown (`ORDER BY ... LIMIT`), `SELECT DISTINCT` / `DISTINCT ON`, and set operations (`UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`). |
+| Our choice | Local manifests use atomic hard links (`os.link`); remote object-store manifests use conditional `PUT` (`If-None-Match: *`) with stdlib-only AWS SigV4 signing and retry on transient `429`/`5xx` errors. |
 
 ## Limitations
 
-- **Deployment.** Network workers have been checked on loopback and across a macOS host and a Linux virtual machine. Cloud cluster scaling and performance on separate physical machines remain unmeasured.
-- **Inputs and SQL.** The coordinator accepts one read-only `SELECT` over a frozen Parquet snapshot. DuckLake and Iceberg table metadata and SQL writes are outside the supported scope.
-- **Window functions.** The planner gathers the input into one task before evaluating a window, so it sees rows from every worker. Adding workers does not parallelize the window calculation.
-- **Skew.** A hash exchange sends equal keys to the same bucket. If one key accounts for much of the work, a single long-running task can determine when the stage finishes.
+- **Deployment.** Network workers have been verified on loopback and across macOS/Linux hosts; large cloud cluster scaling remains outside the automated CI matrix.
+- **Inputs and SQL.** Accepts one read-only `SELECT` over a frozen Parquet snapshot. DuckLake/Iceberg catalogs, DDL/DML writes, and `ROLLUP`/`CUBE` CTEs carrying DuckDB `AGGREGATE_STATE` across Parquet boundaries are outside the supported scope.
+- **Unpartitioned windows & skew.** Window functions with a shared `PARTITION BY` execute in parallel across workers; unpartitioned or disjoint-partition windows still gather to one lane. Under extreme hash-key skew, one hot bucket can dominate stage wall time.
 
-## Benchmarks and license
+## Testing, benchmarks, and license
 
-The benchmark guide covers public input generation, independent answer checks, overhead and compression experiments, and the shared service API. The workload is derived from TPC-H. Its measurements are not official TPC-H results and cannot be compared with published TPC-H results. [Benchmark guide](docs/benchmarks.md) · [Run a two-worker query with S1](docs/benchmarks.md#run-q1-against-s1-on-one-machine) · [TPC-H](https://www.tpc.org/tpch/)
+```sh
+uv run python -m unittest discover -s tests -v
+uv run python bench/check.py runs/sf01/snapshot runs/sf01/queries.json runs/check --workers 2
+```
 
-This project is available under the MIT License. [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+See the [Architecture guide](docs/architecture.md), [Network workers guide](docs/network-workers.md), and [Benchmark guide](docs/benchmarks.md) (including [running against S1](docs/benchmarks.md#run-q1-against-s1-on-one-machine)). Benchmark workloads are derived from [TPC-H](https://www.tpc.org/tpch/) and are not official TPC-H results.
+
+Licensed under the MIT License. [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

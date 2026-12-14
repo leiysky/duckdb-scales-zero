@@ -1,12 +1,16 @@
 import argparse
+import csv
+import io
 import json
 import math
+import shutil
 import time
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .ast import validate_query
+from .explain import format_plan_mermaid, format_plan_text, format_table
 from .network import network_options, worker_factory
 from .objects import ObjectStore
 from .planner import Planner
@@ -15,16 +19,60 @@ from .runtime import engine, execute
 from .storage import bind_snapshot, commit, files_sql, session_settings, snapshot
 
 
-def main():
+def _print_rows(columns, rows, fmt):
+    if fmt == "table":
+        print(format_table(columns, rows))
+    elif fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(columns)
+        writer.writerows(rows)
+        print(buf.getvalue(), end="")
+    else:
+        for row in rows:
+            print(json.dumps(row, default=str))
+
+
+def main(argv=None):
     p = argparse.ArgumentParser(
-        description="Run a read-only query on a frozen Parquet snapshot."
+        description="Run or explain a read-only SQL query on a frozen Parquet snapshot."
     )
     p.add_argument(
         "snapshot", help="snapshot directory, or input key prefix with --listen"
     )
-    p.add_argument("sql", type=Path)
     p.add_argument(
-        "run", type=Path, help="new directory for manifests, plans and results"
+        "sql",
+        nargs="?",
+        type=Path,
+        help="path to a .sql file (omit when passing -c/--sql)",
+    )
+    p.add_argument(
+        "run",
+        nargs="?",
+        type=Path,
+        help="new directory for manifests, plans and results (not needed with --explain)",
+    )
+    p.add_argument(
+        "-c",
+        "--sql",
+        dest="inline_sql",
+        metavar="QUERY",
+        help="inline SQL SELECT statement instead of a file path",
+    )
+    p.add_argument(
+        "--explain",
+        action="store_true",
+        help="compile and print the distributed stage plan without running workers",
+    )
+    p.add_argument(
+        "--explain-sql",
+        action="store_true",
+        help="like --explain, and include the generated DuckDB SQL for each stage",
+    )
+    p.add_argument(
+        "--explain-mermaid",
+        action="store_true",
+        help="compile and print the distributed stage DAG as a Mermaid flowchart",
     )
     p.add_argument("--mode", choices=["distributed", "race"], default="distributed")
     p.add_argument("--workers", type=int, default=4)
@@ -50,103 +98,173 @@ def main():
         type=int,
         help="hash exchange buckets; default equals number of workers",
     )
+    p.add_argument(
+        "--broadcast-mb",
+        type=float,
+        default=8.0,
+        help="broadcast join threshold in MiB (default 8; set 0 to disable)",
+    )
+    p.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="remove an existing run directory before executing",
+    )
     p.add_argument("--print-rows", action="store_true")
+    p.add_argument(
+        "--format",
+        choices=["json", "table", "csv"],
+        default="json",
+        help="row output format when printing rows (table/csv also imply --print-rows)",
+    )
     network_options(p)
     p.add_argument("--object-endpoint", help="shared path-style object service origin")
     p.add_argument("--bucket", help="shared bucket for source tables and run outputs")
-    a = p.parse_args()
+    p.add_argument("--s3-region", help="AWS S3 region for SigV4-authenticated buckets")
+    a = p.parse_args(argv)
+
+    # Support `distduck <snapshot> <run_dir> -c "SELECT ..."` as well as `distduck <snapshot> <sql> <run>`.
+    if a.inline_sql is not None:
+        if a.sql is not None and a.run is None:
+            a.run, a.sql = a.sql, None
+        elif a.sql is not None and a.run is not None:
+            p.error("pass either a SQL file path or -c/--sql, not both")
+        stmt = a.inline_sql.strip().removesuffix(";")
+    else:
+        if a.sql is None:
+            p.error("provide a SQL file path or -c/--sql")
+        stmt = a.sql.read_text().strip().removesuffix(";")
+
+    explain_only = a.explain or a.explain_sql or a.explain_mermaid
+    if not explain_only and a.run is None:
+        p.error("provide a run output directory (or pass --explain)")
     if (
         a.workers < 1
         or a.threads < a.workers
         or a.memory_mb < a.workers
-        or not all(map(math.isfinite, (a.task_timeout, a.race_timeout, a.delay)))
+        or not all(
+            map(
+                math.isfinite,
+                (a.task_timeout, a.race_timeout, a.delay, a.broadcast_mb),
+            )
+        )
         or min(a.task_timeout, a.race_timeout) <= 0
         or a.delay < 0
+        or a.broadcast_mb < 0
         or (a.buckets is not None and a.buckets < 1)
     ):
         p.error("invalid worker, bucket or resource budget")
     if a.mode == "race" and a.buckets is not None:
         p.error("bucket override applies to forced distributed execution")
+
     remote = None
+    store = None
     pool_factory = worker_factory(a)
     if a.listen:
         if not all((a.object_endpoint, a.bucket, a.token_file)):
             p.error("--listen requires --object-endpoint, --bucket and --token-file")
-        store = ObjectStore(a.object_endpoint, a.bucket)
-        remote = dict(
-            endpoint=store.endpoint,
-            bucket=store.bucket,
-            prefix="runs/" + uuid.uuid4().hex,
-        )
-
+        store = ObjectStore.from_env(a.object_endpoint, a.bucket, region=a.s3_region)
+        remote = {
+            "endpoint": store.endpoint,
+            "bucket": store.bucket,
+            "prefix": "runs/" + uuid.uuid4().hex,
+            "region": store.region,
+        }
     elif any((a.object_endpoint, a.bucket, a.token_file, a.tls_cert, a.tls_key)):
         p.error("network worker options require --listen")
-    stmt = a.sql.read_text().strip().removesuffix(";")
+
     with TemporaryDirectory() as scratch:
         db = engine(a.threads, a.memory_mb, scratch)
-        validate_query(db, stmt)
-        tables = store.snapshot(db, a.snapshot) if remote else snapshot(db, a.snapshot)
-        bind_snapshot(db, tables)
-        start = time.monotonic()
-        if a.mode == "race":
-            result, report = race(
-                stmt,
-                tables,
-                a.run,
-                a.workers,
-                a.threads,
-                a.memory_mb,
-                a.delay,
-                timeout=a.race_timeout,
-                task_timeout=a.task_timeout,
-                remote=remote,
-                pool_factory=pool_factory,
-                settings=session_settings(db),
+        try:
+            validate_query(db, stmt)
+            tables = (
+                store.snapshot(db, a.snapshot) if remote else snapshot(db, a.snapshot)
             )
-        else:
-            plan = Planner(db, tables, a.workers, a.buckets).compile(stmt)
-            pool = pool_factory(a.workers, a.threads, a.memory_mb, scratch)
-            try:
-                if remote:
-                    pool.start_all()
-                data = execute(
-                    plan,
-                    pool,
+            bind_snapshot(db, tables)
+            if explain_only:
+                plan = Planner(
+                    db, tables, a.workers, a.buckets, broadcast_mb=a.broadcast_mb
+                ).compile(stmt)
+                if a.explain_mermaid:
+                    print(format_plan_mermaid(plan))
+                else:
+                    print(format_plan_text(plan, show_sql=a.explain_sql))
+                return
+
+            if a.overwrite and a.run.exists():
+                shutil.rmtree(a.run)
+            start = time.monotonic()
+            if a.mode == "race":
+                result, report = race(
+                    stmt,
+                    tables,
                     a.run,
-                    timeout=a.task_timeout,
+                    a.workers,
+                    a.threads,
+                    a.memory_mb,
+                    a.delay,
+                    timeout=a.race_timeout,
+                    task_timeout=a.task_timeout,
                     remote=remote,
-                    exchange_codec="SNAPPY" if remote else None,
+                    pool_factory=pool_factory,
+                    settings=session_settings(db),
                 )
-                publish = store.commit if remote else commit
-                target = (
-                    remote["prefix"] + "/result.json"
-                    if remote
-                    else a.run / "result.json"
-                )
-                result, _ = publish(
-                    target,
-                    dict(
-                        status="complete",
-                        arm="distributed",
-                        files=data["files"],
-                        schema=data["schema"],
-                    ),
-                )
+            else:
+                plan = Planner(
+                    db, tables, a.workers, a.buckets, broadcast_mb=a.broadcast_mb
+                ).compile(stmt)
+                pool = pool_factory(a.workers, a.threads, a.memory_mb, scratch)
+                try:
+                    if remote:
+                        pool.start_all()
+                    data = execute(
+                        plan,
+                        pool,
+                        a.run,
+                        timeout=a.task_timeout,
+                        remote=remote,
+                        exchange_codec="SNAPPY" if remote else None,
+                    )
+                    publish = store.commit if remote else commit
+                    target = (
+                        remote["prefix"] + "/result.json"
+                        if remote
+                        else a.run / "result.json"
+                    )
+                    result, _ = publish(
+                        target,
+                        {
+                            "status": "complete",
+                            "arm": "distributed",
+                            "files": data["files"],
+                            "schema": data["schema"],
+                        },
+                    )
+                finally:
+                    pool.close()
+                report = {"winner": "distributed", "stages": len(plan["stages"])}
+            if remote and a.mode != "race":
+                result["object_manifest"] = store.url(remote["prefix"] + "/result.json")
+                commit(a.run / "result.json", result)
+            secrets = store.configure_duckdb(db) if store else []
+            try:
+                rows = db.execute(
+                    "SELECT * FROM " + files_sql(result["files"], result["schema"])
+                ).fetchall()
             finally:
-                pool.close()
-            report = dict(winner="distributed", stages=len(plan["stages"]))
-        if remote and a.mode != "race":
-            result["object_manifest"] = store.url(remote["prefix"] + "/result.json")
-            commit(a.run / "result.json", result)
-        rows = db.execute(
-            "SELECT * FROM " + files_sql(result["files"], result["schema"])
-        ).fetchall()
-        print(
-            json.dumps(dict(**report, rows=len(rows), elapsed=time.monotonic() - start))
-        )
-        if a.print_rows:
-            for row in rows:
-                print(json.dumps(row, default=str))
+                if store:
+                    store.clear_duckdb(db, secrets)
+            summary = {
+                **report,
+                "rows": len(rows),
+                "elapsed": time.monotonic() - start,
+            }
+            if a.format == "json":
+                print(json.dumps(summary))
+            if a.print_rows or a.format in ("table", "csv"):
+                columns = [name for name, _ in result["schema"]]
+                _print_rows(columns, rows, a.format)
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":
