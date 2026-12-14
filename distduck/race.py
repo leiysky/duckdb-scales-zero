@@ -154,6 +154,8 @@ def race(
         try:
             db = engine(1, max(32, memory // 8), root / "planner-spill")
             apply_settings(db, settings or {})
+            if store:
+                store.configure_duckdb(db)
             bind_snapshot(db, tables)
             plan = Planner(db, tables, workers).compile(statement)
             db.close()
